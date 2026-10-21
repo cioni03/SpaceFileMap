@@ -1,0 +1,174 @@
+name: Build e release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dipendenze di sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgbm-dev
+      - run: cargo test --release
+
+  build-macos:
+    name: macOS (.app universale)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Allinea la versione al tag
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          v = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          s = open("Cargo.toml").read()
+          open("Cargo.toml", "w").write(re.sub(r'^version = ".*"', f'version = "{v}"', s, count=1, flags=re.M))
+          EOF
+      - name: Compila (arm64 + x86_64)
+        run: cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Crea il bundle .app
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          APP="SpaceFileMap.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          lipo -create -output "$APP/Contents/MacOS/SpaceFileMap" \
+            target/aarch64-apple-darwin/release/spacefilemap \
+            target/x86_64-apple-darwin/release/spacefilemap
+          cp assets/SpaceFileMap.icns "$APP/Contents/Resources/AppIcon.icns"
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>SpaceFileMap</string>
+            <key>CFBundleDisplayName</key><string>SpaceFileMap</string>
+            <key>CFBundleIdentifier</key><string>io.github.spacefilemap</string>
+            <key>CFBundleExecutable</key><string>SpaceFileMap</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --sign - --force "$APP"
+          ditto -c -k --keepParent "$APP" "SpaceFileMap-${VERSION}-macOS.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS
+          path: "*.zip"
+
+  build-windows:
+    name: Windows (.exe)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Allinea la versione al tag
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          v = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          s = open("Cargo.toml").read()
+          open("Cargo.toml", "w").write(re.sub(r'^version = ".*"', f'version = "{v}"', s, count=1, flags=re.M))
+          EOF
+      - name: Compila
+        run: cargo build --release
+      - name: Crea il pacchetto zip
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          7z a "SpaceFileMap-${VERSION}-Windows.zip" ./target/release/spacefilemap.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows
+          path: "*.zip"
+
+  build-linux:
+    name: Linux (AppImage)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dipendenze di sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgbm-dev file
+      - name: Allinea la versione al tag
+        run: |
+          python3 - <<'EOF'
+          import os, re
+          v = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          s = open("Cargo.toml").read()
+          open("Cargo.toml", "w").write(re.sub(r'^version = ".*"', f'version = "{v}"', s, count=1, flags=re.M))
+          EOF
+      - name: Compila
+        run: cargo build --release
+      - name: Crea l'AppImage
+        env:
+          ARCH: x86_64
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -O linuxdeploy
+          chmod +x linuxdeploy
+          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/512x512/apps
+          cp target/release/spacefilemap AppDir/usr/bin/
+          cp assets/icon.png AppDir/usr/share/icons/hicolor/512x512/apps/spacefilemap.png
+          cat > AppDir/spacefilemap.desktop <<DESK
+          [Desktop Entry]
+          Type=Application
+          Name=SpaceFileMap
+          Comment=Vedi cosa occupa spazio sul disco
+          Exec=spacefilemap %f
+          Icon=spacefilemap
+          Terminal=false
+          Categories=Utility;FileTools;
+          DESK
+          ./linuxdeploy --appdir AppDir \
+            --executable AppDir/usr/bin/spacefilemap \
+            --desktop-file AppDir/spacefilemap.desktop \
+            --icon-file assets/icon.png \
+            --output appimage
+          mv SpaceFileMap-x86_64.AppImage "SpaceFileMap-${VERSION}-Linux.AppImage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linux
+          path: "*.AppImage"
+
+  release:
+    name: Pubblica la release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

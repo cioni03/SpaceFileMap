@@ -1,0 +1,13 @@
+[package]
+name = "spacefilemap"
+version = "1.0.0"
+edition = "2021"
+description = "Cross-platform disk space explorer with a modern treemap UI"
+license = "MIT"
+
+[dependencies]
+eframe = "0.32"
+rfd = "0.15"
+
+[build-dependencies]
+winresource = "0.1"
