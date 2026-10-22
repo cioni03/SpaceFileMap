@@ -89,7 +89,7 @@ git tag v1.0.1
 git push origin v1.0.1
 ```
 
-To retry an existing tag, open **Actions → Release → Run workflow** on the default branch and enter that existing tag. Both `1.2.3` and `v1.2.3` inputs resolve to the existing spelling (the exact match takes priority). If neither tag exists on GitHub, validation stops before any build: push a tag first. The workflow builds the tagged source, not the selected branch. Enable GitHub Actions in repository settings and allow the release job's `contents: write` permission. No custom secrets are required: publishing uses the automatic `GITHUB_TOKEN`.
+To create or retry a release, open **Actions → Release → Run workflow**, select the source branch and enter a version such as `1.2.3` or `v1.2.3`. If a matching tag exists, the workflow builds that tagged commit (the exact spelling takes priority). Otherwise it builds the selected branch's commit and creates the tag during publication, only after all three builds succeed. Every platform builds the same resolved commit. Enable GitHub Actions in repository settings and allow the release job's `contents: write` permission, including tag creation under any repository rulesets. No custom secrets are required: publishing uses the automatic `GITHUB_TOKEN`.
 
 If GitHub displays “This workflow does not exist”, open the repository's Actions page instead of an old workflow link and check that `release.yml` is present on GitHub's default branch. A tag push only runs workflows present in that tagged commit; pushing workflow changes does not rerun older tags automatically.
 

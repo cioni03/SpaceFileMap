@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag (1.2.3 or v1.2.3)'
+        description: 'Release version (1.2.3 or v1.2.3); creates the tag if missing'
         required: true
         type: string
 
@@ -24,6 +24,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,10 +33,11 @@ jobs:
         id: version
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
         shell: bash
         run: |
           if [[ ! "$TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::Use an existing tag such as 1.2.3 or v1.2.3, not a branch name."
+            echo "::error::Enter a version such as 1.2.3 or v1.2.3, not a branch name."
             exit 1
           fi
           VERSION="${BASH_REMATCH[1]}"
@@ -46,13 +48,22 @@ jobs:
             RESOLVED_TAG="v$VERSION"
           elif git show-ref --verify --quiet "refs/tags/$VERSION"; then
             RESOLVED_TAG="$VERSION"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            RESOLVED_TAG="$TAG"
+            echo "New release: $RESOLVED_TAG will be created after all builds succeed."
           else
-            echo "::error::Neither $VERSION nor v$VERSION exists on GitHub. Push the release tag first: git tag v$VERSION && git push origin v$VERSION"
+            echo "::error::The pushed tag could not be found."
             exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$RESOLVED_TAG"; then
+            SHA="$(git rev-parse "refs/tags/$RESOLVED_TAG^{commit}")"
+          else
+            SHA="$(git rev-parse HEAD)"
           fi
           echo "Resolved $TAG to $RESOLVED_TAG"
           echo "tag=$RESOLVED_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -76,7 +87,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ needs.version.outputs.tag }}
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -144,6 +155,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ needs.version.outputs.sha }}
           name: SpaceFileMap ${{ needs.version.outputs.version }}
           fail_on_unmatched_files: true
           files: dist/*
