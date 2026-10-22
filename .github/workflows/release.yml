@@ -25,6 +25,9 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Validate release tag
         id: version
         env:
@@ -35,8 +38,21 @@ jobs:
             echo "::error::Use an existing tag such as 1.2.3 or v1.2.3, not a branch name."
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          VERSION="${BASH_REMATCH[1]}"
+          # Prefer the exact requested tag, then try the equivalent spelling.
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            RESOLVED_TAG="$TAG"
+          elif git show-ref --verify --quiet "refs/tags/v$VERSION"; then
+            RESOLVED_TAG="v$VERSION"
+          elif git show-ref --verify --quiet "refs/tags/$VERSION"; then
+            RESOLVED_TAG="$VERSION"
+          else
+            echo "::error::Neither $VERSION nor v$VERSION exists on GitHub. Push the release tag first: git tag v$VERSION && git push origin v$VERSION"
+            exit 1
+          fi
+          echo "Resolved $TAG to $RESOLVED_TAG"
+          echo "tag=$RESOLVED_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
