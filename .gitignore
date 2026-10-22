@@ -1,48 +1,33 @@
-# --- Rust ---
-/target
+# Rust
+/target/
 **/*.rs.bk
-*.pdb
 
-# --- Build locali (AppImage / bundle) ---
-AppDir/
-dist/
+# Bundled outputs
+/dist/
+*.app/
+*.dmg
 *.AppImage
-linuxdeploy*
-SpaceFileMap-*.zip
+*.exe
 
-# --- macOS ---
-.DS_Store
-.AppleDouble
-.LSOverride
-._*
-Icon?
-.Spotlight-V100
-.Trashes
-
-# --- Windows ---
-Thumbs.db
-ehthumbs.db
-Desktop.ini
-$RECYCLE.BIN/
-*.lnk
-
-# --- Linux ---
-*~
-.fuse_hidden*
-.directory
-.Trash-*
-
-# --- Editor e IDE ---
-.vscode/
-.idea/
-.fleet/
-.zed/
-.helix/
-*.swp
-*.swo
-*.sublime-*
-*.code-workspace
-
-# --- Segreti e ambienti locali ---
+# Environment and credentials
 .env
 .env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+
+# Editors and operating systems
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
