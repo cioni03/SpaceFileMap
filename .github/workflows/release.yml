@@ -4,12 +4,44 @@ on:
   push:
     tags:
       - '*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag (1.2.3 or v1.2.3)'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Validate release tag
+        id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Use an existing tag such as 1.2.3 or v1.2.3, not a branch name."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     name: Build ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -27,6 +59,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux dependencies
@@ -37,17 +72,14 @@ jobs:
       - name: Align Cargo version with tag
         shell: bash
         run: |
-          TAG="$GITHUB_REF_NAME"
-          VERSION="${TAG#v}"
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Tag non valido: $TAG (usa X.Y.Z oppure vX.Y.Z)"; exit 1; }
           sed -i.bak -E "s/^version = \"[0-9]+\.[0-9]+\.[0-9]+\"/version = \"${VERSION}\"/" Cargo.toml
           rm -f Cargo.toml.bak
+          mkdir -p dist
       - name: Build executable
         run: cargo build --release
       - name: Package macOS DMG
         if: runner.os == 'macOS'
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist/staging/SpaceFileMap.app/Contents/MacOS dist/staging/SpaceFileMap.app/Contents/Resources
           cp target/release/spacefilemap dist/staging/SpaceFileMap.app/Contents/MacOS/SpaceFileMap
           cp assets/SpaceFileMap.icns dist/staging/SpaceFileMap.app/Contents/Resources/SpaceFileMap.icns
@@ -60,28 +92,34 @@ jobs:
       - name: Package Windows executable
         if: runner.os == 'Windows'
         shell: bash
-        run: cp target/release/spacefilemap.exe "dist/SpaceFileMap-${GITHUB_REF_NAME#v}-Windows.exe"
+        run: cp target/release/spacefilemap.exe "dist/SpaceFileMap-${VERSION}-Windows.exe"
       - name: Package Linux AppImage
         if: runner.os == 'Linux'
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist/AppDir/usr/bin dist/AppDir/usr/share/applications
           cp target/release/spacefilemap dist/AppDir/usr/bin/spacefilemap
           cp assets/icon.png dist/AppDir/spacefilemap.png
           printf '[Desktop Entry]\nName=SpaceFileMap\nExec=spacefilemap\nIcon=spacefilemap\nType=Application\nCategories=Utility;\n' > dist/AppDir/usr/share/applications/spacefilemap.desktop
           printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/spacefilemap" "$@"\n' > dist/AppDir/AppRun
           chmod +x dist/AppDir/AppRun
-          curl -fsSL -o appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x appimagetool
-          ARCH=x86_64 ./appimagetool dist/AppDir "dist/SpaceFileMap-${VERSION}-Linux.AppImage"
+          curl --fail --location --retry 3 -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy
+          APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT="SpaceFileMap-${VERSION}-Linux.AppImage" ./linuxdeploy \
+            --appdir dist/AppDir --executable target/release/spacefilemap \
+            --desktop-file dist/AppDir/usr/share/applications/spacefilemap.desktop \
+            --icon-file dist/AppDir/spacefilemap.png --output appimage
+          mv "SpaceFileMap-${VERSION}-Linux.AppImage" dist/
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.name }}
-          path: dist/*
+          path: dist/SpaceFileMap-*.${{ matrix.ext }}
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -89,5 +127,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: SpaceFileMap ${{ needs.version.outputs.version }}
+          fail_on_unmatched_files: true
           files: dist/*
           generate_release_notes: true
