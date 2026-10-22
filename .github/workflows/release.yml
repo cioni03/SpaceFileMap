@@ -90,6 +90,11 @@ jobs:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'macOS'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'macOS'
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -103,6 +108,18 @@ jobs:
           rm -f Cargo.toml.bak
           mkdir -p dist
       - name: Build executable
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p target/release
+          lipo -create \
+            target/aarch64-apple-darwin/release/spacefilemap \
+            target/x86_64-apple-darwin/release/spacefilemap \
+            -output target/release/spacefilemap
+          file target/release/spacefilemap
+      - name: Build executable (Windows/Linux)
+        if: runner.os != 'macOS'
         run: cargo build --release
       - name: Package macOS DMG
         if: runner.os == 'macOS'

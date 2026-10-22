@@ -49,7 +49,7 @@ Go to the [**Releases**](../../releases) page and pick the file for your system:
 
 | System | File |
 |---|---|
-| macOS (runner's native architecture) | `SpaceFileMap-x.y.z-macOS.dmg` |
+| macOS (Intel and Apple Silicon, universal) | `SpaceFileMap-x.y.z-macOS.dmg` |
 | Windows (x86_64) | `SpaceFileMap-x.y.z-Windows.exe` |
 | Linux | `SpaceFileMap-x.y.z-Linux.AppImage` |
 
