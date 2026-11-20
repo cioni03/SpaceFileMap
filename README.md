@@ -18,24 +18,26 @@ No ads, no account, no data ever leaving your computer.
 
 Pick a folder and SpaceFileMap draws a **map of tiles**: the bigger the file or folder, the bigger its tile. Subfolders appear inside their parent folders, so **a single glance shows you the whole hierarchy** — and exactly who is eating your disk.
 
-Each color is a type of content: images in green, videos in purple, audio in amber, archives in coral, documents in blue.
+Each color is a type of content: images in green, videos in purple, audio in amber, archives in coral, documents in blue, code & development files in cyan. Small files are automatically grouped into clean summary clusters to prevent map clutter.
 
 ## 📊 The bar view
 
-Prefer numbers? Switch to the **List** view: every row has a **bar proportional to its size** — the biggest items jump out without reading a single digit. You also get each file's **extension** (MP4, ZIP…), the **number of files** inside every folder, and **folders highlighted** with an icon and bold name.
+Prefer numbers? Switch to the **List** view: every row has a **bar proportional to its size** — the biggest items jump out without reading a single digit.
+- **Sort by any column**: Click on Name, Extension, Files, Size, or % to sort in ascending or descending order.
+- **Instant Search / Filter**: Type in the search box to filter files and folders by name in real time, across both the Map and List views.
 
 ## 🖱️ Everything one click away
 
 - **Click a folder** → zoom into it (even deep down, straight from the map)
 - **Click a file** → open it with the default app
 - **Click the path bar at the top** → jump to any level
-- **Right-click** → open, **copy the file** to paste it in Finder/Explorer (or anywhere), reveal in file manager, copy the path, or **delete** (with confirmation — it goes to the trash and the map updates instantly)
+- **Right-click** → open, **copy the file** to paste it in Finder/Explorer (or anywhere), reveal in file manager, copy the path, or **delete** (native trash integration with instant undo support)
 
 ## 📋 Always informed
 
-- The **side panel** breaks down space by type (how much your videos, photos, music… weigh), lists the 7 heaviest items and shows details about whatever you're hovering
+- The **side panel** breaks down space by type (how much your videos, photos, code, music… weigh), lists the 7 heaviest items and shows details about whatever you're hovering
 - The **stats bar** sums up total size, number of files and folders, and how long the scan took
-- Scanning runs in the background: **the app never freezes**, even on huge folders
+- High-performance **parallel multi-threaded scanning** (`Rayon`): scans hundreds of thousands of files in seconds with instantaneous cancellation at any time.
 
 ## ⚡ Start even faster
 
