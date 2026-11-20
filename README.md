@@ -29,13 +29,13 @@ Prefer numbers? Switch to the **List** view: every row has a **bar proportional 
 ## 🖱️ Everything one click away
 
 - **Click a folder** → zoom into it (even deep down, straight from the map)
-- **Click a file** → open it with the default app
-- **Click the path bar at the top** → jump to any level
-- **Right-click** → open, **copy the file** to paste it in Finder/Explorer (or anywhere), reveal in file manager, copy the path, or **delete** (native trash integration with instant undo support)
+- **Click a file** → select it; **double-click** → open it with the default app
+- **Click a folder in the breadcrumb** to jump to it, use **Su** to go up one level, or open **…** to reach intermediate folders when the path is too long
+- **Right-click** → open, **copy the file** to paste it in Finder/Explorer (or anywhere), reveal in the file manager, copy its path, or move it to the Trash after confirming
 
 ## 📋 Always informed
 
-- The **side panel** breaks down space by type (how much your videos, photos, code, music… weigh), lists the 7 heaviest items and shows details about whatever you're hovering
+- **Riepilogo** shows details and actions for the selected item, a breakdown by file type, and the 7 heaviest items. It opens beside the results on wide windows and as its own view on smaller windows.
 - The **stats bar** sums up total size, number of files and folders, and how long the scan took
 - High-performance **parallel multi-threaded scanning** (`Rayon`): scans hundreds of thousands of files in seconds with instantaneous cancellation at any time.
 

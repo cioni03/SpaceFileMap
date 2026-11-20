@@ -49,7 +49,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("SpaceFileMap — spazio disco")
             .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([720.0, 480.0])
+            .with_min_inner_size([560.0, 420.0])
             .with_icon(window_icon()),
         ..Default::default()
     };

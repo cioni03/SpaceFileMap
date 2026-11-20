@@ -1,21 +1,22 @@
 use crate::{
     model::{
-        fmt_pct, node_at, path_at, pretty_count, pretty_size, truncate, Action, Cat, Info, Node,
-        SortColumn, SortOrder, CATS,
+        fmt_pct, node_at, path_at, pretty_count, pretty_size, Action, Cat, Info, Node, SortColumn,
+        SortOrder, CATS,
     },
     platform::{copy_file_to_clipboard, reveal_in_file_manager, PASTE_HINT, REVEAL_LABEL},
     treemap::squarify,
     ui::{
-        components::{fit_chars, paint_folder_icon, tile_text},
+        components::{cell_text, paint_folder_icon, tile_text},
         theme::{sb, DIM, HOVER_ROW, MAP_BG, PANEL, RED, STROKE, TEXT},
     },
 };
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, CursorIcon, FontId, Id, Layout, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Vec2,
+    self, Align, Align2, Button, Color32, CursorIcon, FontId, Id, Label, Layout, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 use std::path::{Path, PathBuf};
 
+#[derive(Default)]
 pub struct FrameOutput {
     pub hover: Option<Info>,
     pub selected: Option<Info>,
@@ -23,6 +24,7 @@ pub struct FrameOutput {
     pub copy: Option<String>,
     pub status: Option<String>,
     pub delete: Option<Info>,
+    pub show_list: bool,
 }
 
 pub struct MapCtx<'a> {
@@ -31,6 +33,7 @@ pub struct MapCtx<'a> {
     pub root: &'a Node,
     pub hover: &'a mut Option<Info>,
     pub selected: &'a mut Option<Info>,
+    pub active_selection: Option<&'a [usize]>,
     pub action: &'a mut Option<Action>,
     pub copy: &'a mut Option<String>,
     pub status: &'a mut Option<String>,
@@ -126,14 +129,14 @@ pub fn draw_map(
     root: &Node,
     base: &[usize],
     search_query: &str,
+    selected: Option<&[usize]>,
     out: &mut FrameOutput,
 ) {
     let node = node_at(root, base);
-    let size = ui.available_size();
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(size.x.max(120.0), size.y.max(160.0)),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(ui.available_size().max(Vec2::ZERO), Sense::hover());
+    if rect.width() < 12.0 || rect.height() < 12.0 {
+        return;
+    }
     let p = ui.painter();
     p.rect_filled(rect, 12.0f32, MAP_BG);
     p.rect_stroke(
@@ -153,16 +156,19 @@ pub fn draw_map(
         .collect();
 
     if filtered_items.is_empty() {
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            if query.is_empty() {
-                "Cartella vuota oppure senza file leggibili"
-            } else {
-                "Nessun elemento corrispondente alla ricerca"
-            },
-            FontId::proportional(13.0),
-            DIM,
+        ui.place(
+            rect.shrink(6.0),
+            Label::new(
+                RichText::new(if query.is_empty() {
+                    "Nessun elemento con dimensione maggiore di zero. Controlla l’elenco."
+                } else {
+                    "Nessun risultato visibile nella mappa. Controlla l’elenco o azzera il filtro."
+                })
+                .size(13.0)
+                .color(DIM),
+            )
+            .wrap()
+            .halign(Align::Center),
         );
         return;
     }
@@ -186,6 +192,7 @@ pub fn draw_map(
         root,
         hover: &mut out.hover,
         selected: &mut out.selected,
+        active_selection: selected,
         action: &mut out.action,
         copy: &mut out.copy,
         status: &mut out.status,
@@ -195,7 +202,8 @@ pub fn draw_map(
     for (child_idx, seg) in squarify(inner, &items) {
         if child_idx == CLUSTER_INDEX {
             if let Some((count, total_sz)) = cluster_info {
-                draw_cluster_tile(&mut ctx, node, seg.shrink(0.8), count, total_sz);
+                out.show_list |=
+                    draw_cluster_tile(&mut ctx, node, seg.shrink(0.8), count, total_sz);
             }
         } else {
             let mut path = base.to_vec();
@@ -205,9 +213,15 @@ pub fn draw_map(
     }
 }
 
-fn draw_cluster_tile(ctx: &mut MapCtx, parent: &Node, tile: Rect, count: usize, cluster_size: u64) {
+fn draw_cluster_tile(
+    ctx: &mut MapCtx,
+    parent: &Node,
+    tile: Rect,
+    count: usize,
+    cluster_size: u64,
+) -> bool {
     if tile.width() < 4.0 || tile.height() < 4.0 {
-        return;
+        return false;
     }
     let pct = if parent.size > 0 {
         cluster_size as f32 * 100.0 / parent.size as f32
@@ -231,8 +245,8 @@ fn draw_cluster_tile(ctx: &mut MapCtx, parent: &Node, tile: Rect, count: usize, 
             Stroke::new(1.4_f32, Color32::WHITE),
             StrokeKind::Inside,
         );
-        resp.clone().on_hover_text(format!(
-            "+{} altri elementi minori\n{} totali · {}% della cartella",
+        resp.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!(
+            "+{} altri elementi minori\n{} totali · {}% della cartella\nClic per vederli nell’elenco",
             count,
             pretty_size(cluster_size),
             fmt_pct(pct as f64)
@@ -242,6 +256,7 @@ fn draw_cluster_tile(ctx: &mut MapCtx, parent: &Node, tile: Rect, count: usize, 
     if tile.width() > 50.0 && tile.height() > 22.0 {
         tile_text(
             ctx.ui.painter(),
+            tile,
             tile.min + Vec2::new(6.0, 4.0),
             Align2::LEFT_TOP,
             &format!("+{} altri", count),
@@ -252,6 +267,7 @@ fn draw_cluster_tile(ctx: &mut MapCtx, parent: &Node, tile: Rect, count: usize, 
     if tile.width() > 60.0 && tile.height() > 38.0 {
         tile_text(
             ctx.ui.painter(),
+            tile,
             tile.min + Vec2::new(6.0, 19.0),
             Align2::LEFT_TOP,
             &format!("{} · {}%", pretty_size(cluster_size), fmt_pct(pct as f64)),
@@ -259,6 +275,7 @@ fn draw_cluster_tile(ctx: &mut MapCtx, parent: &Node, tile: Rect, count: usize, 
             Color32::from_white_alpha(200),
         );
     }
+    resp.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -280,6 +297,7 @@ pub fn draw_tile(
         0.0
     };
     let id = Id::new(("tile", &path));
+    let is_selected = ctx.active_selection == Some(path.as_slice());
     let mut color = child.cat.color();
     if depth > 0 {
         color = color.gamma_multiply((1.0 - 0.07 * depth as f32).max(0.62));
@@ -303,20 +321,22 @@ pub fn draw_tile(
         let content =
             Rect::from_min_max(Pos2::new(tile.min.x, tile.min.y + strip_h + 1.0), tile.max);
 
-        let resp = ctx.ui.interact(tile, id, Sense::click());
+        let resp = ctx.ui.interact(strip, id, Sense::click());
         ctx.ui
             .painter()
             .rect_filled(tile, 3.5f32, color.gamma_multiply(0.34));
         ctx.ui
             .painter()
             .rect_filled(strip, 3.5f32, color.gamma_multiply(0.95));
-        if resp.hovered() {
+        if resp.hovered() || resp.has_focus() || is_selected {
             ctx.ui.painter().rect_stroke(
                 tile,
                 3.5,
                 Stroke::new(1.4_f32, Color32::WHITE),
                 StrokeKind::Inside,
             );
+        }
+        if resp.hovered() {
             *ctx.hover = Some(info_for(ctx.root_path, ctx.root, pct, &path));
             resp.clone().on_hover_cursor(CursorIcon::PointingHand);
             resp.clone().on_hover_text(format!(
@@ -327,8 +347,10 @@ pub fn draw_tile(
                 full_path.display()
             ));
         }
-        if resp.clicked() {
+        if resp.clicked() || resp.secondary_clicked() {
             *ctx.selected = Some(info_for(ctx.root_path, ctx.root, pct, &path));
+        }
+        if resp.clicked() {
             *ctx.action = Some(Action::Navigate(path.clone()));
         }
         item_context_menu(
@@ -346,9 +368,10 @@ pub fn draw_tile(
         if strip.width() > 34.0 {
             tile_text(
                 ctx.ui.painter(),
+                strip,
                 strip.min + Vec2::new(6.0, strip_h * 0.5),
                 Align2::LEFT_CENTER,
-                &truncate(&child.name, fit_chars(strip.width(), 11.0)),
+                &child.name,
                 FontId::proportional(11.0),
                 Color32::WHITE,
             );
@@ -366,13 +389,15 @@ pub fn draw_tile(
             color
         };
         ctx.ui.painter().rect_filled(tile, 3.5f32, fill);
-        if resp.hovered() {
+        if resp.hovered() || resp.has_focus() || is_selected {
             ctx.ui.painter().rect_stroke(
                 tile,
                 3.5,
                 Stroke::new(1.4_f32, Color32::WHITE),
                 StrokeKind::Inside,
             );
+        }
+        if resp.hovered() {
             *ctx.hover = Some(info_for(ctx.root_path, ctx.root, pct, &path));
             resp.clone().on_hover_cursor(CursorIcon::PointingHand);
             resp.clone().on_hover_text(format!(
@@ -383,13 +408,13 @@ pub fn draw_tile(
                 full_path.display()
             ));
         }
-        if resp.clicked() {
+        if resp.clicked() || resp.secondary_clicked() {
             *ctx.selected = Some(info_for(ctx.root_path, ctx.root, pct, &path));
-            *ctx.action = Some(if child.is_dir() {
-                Action::Navigate(path.clone())
-            } else {
-                Action::OpenFile(full_path.clone())
-            });
+        }
+        if resp.clicked() && child.is_dir() {
+            *ctx.action = Some(Action::Navigate(path.clone()));
+        } else if !child.is_dir() && should_open_file(&resp, is_selected) {
+            *ctx.action = Some(Action::OpenFile(full_path));
         }
         item_context_menu(
             ctx.ui,
@@ -406,9 +431,10 @@ pub fn draw_tile(
         if tile.width() > 46.0 && tile.height() > 24.0 {
             tile_text(
                 ctx.ui.painter(),
+                tile,
                 tile.min + Vec2::new(6.0, 5.0),
                 Align2::LEFT_TOP,
-                &truncate(&child.name, fit_chars(tile.width(), 11.0)),
+                &child.name,
                 FontId::proportional(11.0),
                 Color32::WHITE,
             );
@@ -416,6 +442,7 @@ pub fn draw_tile(
         if tile.width() > 60.0 && tile.height() > 42.0 {
             tile_text(
                 ctx.ui.painter(),
+                tile,
                 tile.min + Vec2::new(6.0, 20.0),
                 Align2::LEFT_TOP,
                 &format!("{} · {}%", pretty_size(child.size), fmt_pct(pct as f64)),
@@ -424,6 +451,62 @@ pub fn draw_tile(
             );
         }
     }
+}
+
+fn should_open_file(resp: &egui::Response, already_selected: bool) -> bool {
+    // egui counts consecutive clicks even when they land on different widgets.
+    (already_selected && (resp.double_clicked() || resp.triple_clicked()))
+        || (resp.clicked()
+            && resp.has_focus()
+            && resp.ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+}
+
+const LIST_COLUMNS: [(SortColumn, &str, f32); 5] = [
+    (SortColumn::Name, "Nome", 0.0),
+    (SortColumn::Extension, "Tipo", 65.0),
+    (SortColumn::FileCount, "File", 76.0),
+    (SortColumn::Size, "Dimensione", 108.0),
+    (SortColumn::Percentage, "%", 70.0),
+];
+
+fn list_columns(
+    rect: Rect,
+    compact: bool,
+) -> impl Iterator<Item = (SortColumn, &'static str, Rect)> {
+    let fixed = if compact { 178.0 } else { 319.0 };
+    let mut left = rect.left();
+    LIST_COLUMNS
+        .into_iter()
+        .filter_map(move |(col, label, width)| {
+            if compact && matches!(col, SortColumn::Extension | SortColumn::FileCount) {
+                return None;
+            }
+            let width = if col == SortColumn::Name {
+                (rect.width() - fixed).max(0.0)
+            } else {
+                width
+            };
+            let cell = Rect::from_min_max(
+                Pos2::new(left, rect.top()),
+                Pos2::new(left + width, rect.bottom()),
+            );
+            left += width;
+            Some((col, label, cell))
+        })
+}
+
+fn sort_by_column(col: SortColumn, sort_col: &mut SortColumn, sort_order: &mut SortOrder) {
+    *sort_order = if *sort_col == col {
+        match *sort_order {
+            SortOrder::Ascending => SortOrder::Descending,
+            SortOrder::Descending => SortOrder::Ascending,
+        }
+    } else if matches!(col, SortColumn::Name | SortColumn::Extension) {
+        SortOrder::Ascending
+    } else {
+        SortOrder::Descending
+    };
+    *sort_col = col;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,184 +518,162 @@ pub fn draw_list(
     search_query: &str,
     sort_col: &mut SortColumn,
     sort_order: &mut SortOrder,
+    selected: Option<&[usize]>,
     out: &mut FrameOutput,
 ) {
     let node = node_at(root, base);
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let width = ui.available_width();
-            let col_pct = 52.0f32;
-            let col_size = 92.0f32;
-            let col_files = 58.0f32;
-            let gap = 12.0f32;
-            let right = width - 12.0;
-            let x_pct = right;
-            let x_size = right - col_pct - gap;
-            let x_files = x_size - col_size - gap;
-            let x_ext = x_files - col_files - gap;
-            let x_name = 30.0f32;
-            let name_zone = (x_ext - gap - x_name).max(60.0);
-
-            // Intestazioni interattive e ordinabili
-            let (hr, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
-
-            let mut header_btn =
-                |text: &str, col: SortColumn, align: Align2, x_pos: f32, is_right_aligned: bool| {
-                    let is_active = *sort_col == col;
-                    let arrow = if is_active {
-                        if *sort_order == SortOrder::Ascending {
-                            " ▲"
-                        } else {
-                            " ▼"
-                        }
-                    } else {
-                        ""
-                    };
-                    let label = format!("{text}{arrow}");
-                    let font = if is_active {
-                        sb(11.0)
-                    } else {
-                        FontId::proportional(11.0)
-                    };
-                    let pos = if is_right_aligned {
-                        hr.right_center() + Vec2::new(-(width - x_pos), 0.0)
-                    } else {
-                        hr.left_center() + Vec2::new(x_pos, 0.0)
-                    };
-                    let rect = match align {
-                        Align2::RIGHT_CENTER => Rect::from_min_max(
-                            Pos2::new(pos.x - 70.0, hr.min.y),
-                            Pos2::new(pos.x, hr.max.y),
-                        ),
-                        Align2::LEFT_CENTER => Rect::from_min_max(
-                            Pos2::new(pos.x, hr.min.y),
-                            Pos2::new(pos.x + 80.0, hr.max.y),
-                        ),
-                        _ => Rect::from_center_size(pos, Vec2::new(60.0, 18.0)),
-                    };
-                    let resp = ui.allocate_rect(rect, Sense::click());
-                    let color = if is_active || resp.hovered() {
-                        TEXT
-                    } else {
-                        DIM
-                    };
-                    ui.painter().text(pos, align, &label, font, color);
-                    if resp.hovered() {
-                        resp.clone().on_hover_cursor(CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        if *sort_col == col {
-                            *sort_order = match *sort_order {
-                                SortOrder::Ascending => SortOrder::Descending,
-                                SortOrder::Descending => SortOrder::Ascending,
-                            };
-                        } else {
-                            *sort_col = col;
-                            *sort_order = if col == SortColumn::Name || col == SortColumn::Extension
-                            {
-                                SortOrder::Ascending
-                            } else {
-                                SortOrder::Descending
-                            };
-                        }
-                    }
-                };
-
-            header_btn("Nome", SortColumn::Name, Align2::LEFT_CENTER, x_name, false);
-            header_btn(
-                "Est",
-                SortColumn::Extension,
-                Align2::RIGHT_CENTER,
-                x_ext,
-                true,
-            );
-            header_btn(
-                "File",
-                SortColumn::FileCount,
-                Align2::RIGHT_CENTER,
-                x_files,
-                true,
-            );
-            header_btn(
-                "Dimensione",
-                SortColumn::Size,
-                Align2::RIGHT_CENTER,
-                x_size,
-                true,
-            );
-            header_btn(
-                "%",
-                SortColumn::Percentage,
-                Align2::RIGHT_CENTER,
-                x_pct,
-                true,
-            );
-
-            ui.add_space(4.0);
-
-            // Filtro e ordinamento
-            let query = search_query.trim().to_lowercase();
-            let mut items: Vec<(usize, &Node)> = node
-                .children()
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| query.is_empty() || c.name.to_lowercase().contains(&query))
-                .collect();
-
-            if items.is_empty() {
-                ui.add_space(30.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("Nessun elemento corrispondente alla ricerca.")
-                            .size(13.0)
-                            .color(DIM),
-                    );
-                });
-                return;
-            }
-
-            items.sort_by(|a, b| {
-                let ord = match sort_col {
-                    SortColumn::Name => a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()),
-                    SortColumn::Extension => {
-                        let ext_a = Path::new(&a.1.name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("");
-                        let ext_b = Path::new(&b.1.name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("");
-                        ext_a.cmp(ext_b).then_with(|| a.1.name.cmp(&b.1.name))
-                    }
-                    SortColumn::FileCount => a.1.file_count().cmp(&b.1.file_count()),
-                    SortColumn::Size | SortColumn::Percentage => a.1.size.cmp(&b.1.size),
-                };
-                match sort_order {
-                    SortOrder::Ascending => ord,
-                    SortOrder::Descending => ord.reverse(),
+    // Riserva lo spazio della scrollbar anche nell’intestazione, per allinearla alle righe.
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
+    let compact = width < 430.0;
+    if compact {
+        let sort_label = LIST_COLUMNS
+            .iter()
+            .find(|(col, _, _)| col == sort_col)
+            .unwrap()
+            .1;
+        ui.menu_button(
+            format!(
+                "Ordina: {sort_label} {}",
+                if *sort_order == SortOrder::Ascending {
+                    "↑"
+                } else {
+                    "↓"
                 }
-            });
+            ),
+            |ui| {
+                for (col, label, _) in LIST_COLUMNS {
+                    if ui.selectable_label(*sort_col == col, label).clicked() {
+                        sort_by_column(col, sort_col, sort_order);
+                        ui.close();
+                    }
+                }
+            },
+        );
+    }
+    let (header, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+    ui.painter().rect_filled(header, 6.0, PANEL);
+    for (col, label, cell) in list_columns(header, compact) {
+        let active = *sort_col == col;
+        let label = if active {
+            format!(
+                "{label} {}",
+                if *sort_order == SortOrder::Ascending {
+                    "↑"
+                } else {
+                    "↓"
+                }
+            )
+        } else {
+            label.to_owned()
+        };
+        let resp = ui.interact(
+            cell,
+            ui.make_persistent_id(("sort", col as u8)),
+            Sense::click(),
+        );
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, &label)
+        });
+        if active || resp.hovered() || resp.has_focus() {
+            ui.painter()
+                .rect_filled(cell.shrink2(Vec2::splat(1.0)), 5.0, HOVER_ROW);
+        }
+        cell_text(
+            ui.painter(),
+            cell.shrink2(Vec2::new(8.0, 0.0)),
+            col != SortColumn::Name,
+            &label,
+            sb(12.0),
+            if active || resp.hovered() { TEXT } else { DIM },
+        );
+        if resp.clicked() {
+            sort_by_column(col, sort_col, sort_order);
+        }
+    }
+    ui.add_space(4.0);
 
-            let max_size = items.iter().map(|(_, c)| c.size).max().unwrap_or(1).max(1);
+    let query = search_query.trim().to_lowercase();
+    let mut items: Vec<(usize, &Node)> = node
+        .children()
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| query.is_empty() || c.name.to_lowercase().contains(&query))
+        .collect();
 
-            for (orig_idx, child) in items {
+    if items.is_empty() {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(if query.is_empty() {
+                    "Questa cartella è vuota."
+                } else {
+                    "Nessun elemento corrispondente al filtro."
+                })
+                .size(13.0)
+                .color(DIM),
+            );
+        });
+        return;
+    }
+
+    items.sort_by(|a, b| {
+        let ord = match sort_col {
+            SortColumn::Name => a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()),
+            SortColumn::Extension => {
+                let ext_a = Path::new(&a.1.name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                let ext_b = Path::new(&b.1.name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                ext_a.cmp(ext_b).then_with(|| a.1.name.cmp(&b.1.name))
+            }
+            SortColumn::FileCount => a.1.file_count().cmp(&b.1.file_count()),
+            SortColumn::Size | SortColumn::Percentage => a.1.size.cmp(&b.1.size),
+        };
+        match sort_order {
+            SortOrder::Ascending => ord,
+            SortOrder::Descending => ord.reverse(),
+        }
+    });
+
+    let max_size = items.iter().map(|(_, c)| c.size).max().unwrap_or(1).max(1);
+
+    ScrollArea::vertical()
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .auto_shrink([false, false])
+        .show_rows(ui, 32.0, items.len(), |ui, range| {
+            let first_row = range.start;
+            for (offset, &(orig_idx, child)) in items[range].iter().enumerate() {
                 let pct = if node.size > 0 {
                     child.size as f64 * 100.0 / node.size as f64
                 } else {
                     0.0
                 };
-                let resp = ui.add_sized(
-                    [width, 30.0],
-                    Button::new(RichText::new(" ").size(12.0))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE),
+                let (r, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+                let resp = ui.interact(
+                    r,
+                    ui.make_persistent_id(("list_row", orig_idx)),
+                    Sense::click(),
                 );
-                let r = resp.rect;
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &child.name)
+                });
                 let p = ui.painter();
+                let mut v = base.to_vec();
+                v.push(orig_idx);
+                let is_selected = selected == Some(v.as_slice());
+                if resp.hovered() || resp.has_focus() || is_selected {
+                    p.rect_filled(r, 5.0, HOVER_ROW);
+                } else if (first_row + offset) % 2 == 0 {
+                    p.rect_filled(r, 5.0, PANEL);
+                }
 
                 let frac = child.size as f32 / max_size as f32;
+                let name_zone = list_columns(r, compact).next().unwrap().2.width() - 16.0;
                 let bar_w = (name_zone * frac).max(if child.size > 0 { 2.0 } else { 0.0 });
                 if bar_w > 0.0 {
                     let bar = Rect::from_min_size(
@@ -636,94 +697,66 @@ pub fn draw_list(
                         child.cat.color(),
                     );
                 }
-                p.text(
-                    r.left_center() + Vec2::new(x_name, 0.0),
-                    Align2::LEFT_CENTER,
-                    truncate(
-                        &format!("{}{}", child.name, if child.is_dir() { "  ›" } else { "" }),
-                        fit_chars(name_zone, 12.5),
-                    ),
-                    if child.is_dir() {
-                        sb(12.5)
-                    } else {
-                        FontId::proportional(12.5)
-                    },
-                    TEXT,
-                );
-                p.text(
-                    r.right_center() + Vec2::new(-(width - x_ext), 0.0),
-                    Align2::RIGHT_CENTER,
-                    if child.is_dir() {
-                        "—".to_string()
-                    } else {
-                        Path::new(&child.name)
+                for (col, _, mut cell) in list_columns(r, compact) {
+                    cell.max.x -= 8.0;
+                    let is_name = col == SortColumn::Name;
+                    let text = match col {
+                        SortColumn::Name => {
+                            cell.min.x += 30.0;
+                            child.name.clone()
+                        }
+                        SortColumn::Extension if !child.is_dir() => Path::new(&child.name)
                             .extension()
                             .and_then(|e| e.to_str())
-                            .map(|e| truncate(&e.to_uppercase(), 4))
-                            .unwrap_or_else(|| "—".into())
-                    },
-                    FontId::proportional(11.0),
-                    DIM,
-                );
-                p.text(
-                    r.right_center() + Vec2::new(-(width - x_files), 0.0),
-                    Align2::RIGHT_CENTER,
-                    if child.is_dir() {
-                        pretty_count(child.file_count())
-                    } else {
-                        "—".into()
-                    },
-                    FontId::proportional(11.0),
-                    DIM,
-                );
-                p.text(
-                    r.right_center() + Vec2::new(-(width - x_size), 0.0),
-                    Align2::RIGHT_CENTER,
-                    pretty_size(child.size),
-                    FontId::proportional(12.0),
-                    TEXT,
-                );
-                p.text(
-                    r.right_center() + Vec2::new(-(width - x_pct), 0.0),
-                    Align2::RIGHT_CENTER,
-                    format!("{}%", fmt_pct(pct)),
-                    FontId::proportional(11.5),
-                    DIM,
-                );
-                let mut v = base.to_vec();
-                v.push(orig_idx);
+                            .map(str::to_uppercase)
+                            .unwrap_or_else(|| "—".into()),
+                        SortColumn::FileCount if child.is_dir() => pretty_count(child.file_count()),
+                        SortColumn::Size => pretty_size(child.size),
+                        SortColumn::Percentage => format!("{}%", fmt_pct(pct)),
+                        _ => "—".into(),
+                    };
+                    cell_text(
+                        p,
+                        cell,
+                        !is_name,
+                        &text,
+                        if is_name && child.is_dir() {
+                            sb(13.0)
+                        } else {
+                            FontId::proportional(12.0)
+                        },
+                        if is_name || col == SortColumn::Size {
+                            TEXT
+                        } else {
+                            DIM
+                        },
+                    );
+                }
                 if resp.hovered() {
-                    resp.clone().on_hover_cursor(CursorIcon::PointingHand);
+                    resp.clone()
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(&child.name);
                     out.hover = Some(info_for(root_path, root, pct as f32, &v));
                 }
-                if resp.clicked() {
+                if resp.clicked() || resp.secondary_clicked() {
                     out.selected = Some(info_for(root_path, root, pct as f32, &v));
-                    let child_path = path_at(root_path, root, &v);
-                    out.action = Some(if child.is_dir() {
-                        Action::Navigate(v.clone())
-                    } else {
-                        Action::OpenFile(child_path)
-                    });
                 }
-                let mut action_local = out.action.take();
-                let mut copy_local = out.copy.take();
-                let mut status_local = out.status.take();
-                let mut delete_local = out.delete.take();
+                if resp.clicked() && child.is_dir() {
+                    out.action = Some(Action::Navigate(v.clone()));
+                } else if !child.is_dir() && should_open_file(&resp, is_selected) {
+                    out.action = Some(Action::OpenFile(path_at(root_path, root, &v)));
+                }
                 item_context_menu(
                     ui,
                     &resp,
                     root_path,
                     root,
                     &v,
-                    &mut action_local,
-                    &mut copy_local,
-                    &mut status_local,
-                    &mut delete_local,
+                    &mut out.action,
+                    &mut out.copy,
+                    &mut out.status,
+                    &mut out.delete,
                 );
-                out.action = action_local;
-                out.copy = copy_local;
-                out.status = status_local;
-                out.delete = delete_local;
             }
         });
 }
@@ -784,9 +817,13 @@ pub fn draw_top_items(
     root_path: &Path,
     root: &Node,
     base: &[usize],
+    selected: Option<&[usize]>,
     out: &mut FrameOutput,
 ) {
     let node = node_at(root, base);
+    if node.children().is_empty() {
+        ui.label(RichText::new("Questa cartella è vuota.").color(DIM));
+    }
     for (i, child) in node.children().iter().take(7).enumerate() {
         let pct = if node.size > 0 {
             child.size as f32 * 100.0 / node.size as f32
@@ -810,10 +847,14 @@ pub fn draw_top_items(
             4.0,
             child.cat.color(),
         );
-        p.text(
-            r.left_center() + Vec2::new(18.0, 0.0),
-            Align2::LEFT_CENTER,
-            truncate(&child.name, 26),
+        let mut name_cell = r;
+        name_cell.min.x += 18.0;
+        name_cell.max.x -= 96.0;
+        cell_text(
+            p,
+            name_cell,
+            false,
+            &child.name,
             FontId::proportional(12.0),
             TEXT,
         );
@@ -827,17 +868,18 @@ pub fn draw_top_items(
         let mut idx = base.to_vec();
         idx.push(i);
         if resp.hovered() {
-            resp.clone().on_hover_cursor(CursorIcon::PointingHand);
+            resp.clone()
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(&child.name);
             out.hover = Some(info_for(root_path, root, pct, &idx));
         }
-        if resp.clicked() {
+        if resp.clicked() || resp.secondary_clicked() {
             out.selected = Some(info_for(root_path, root, pct, &idx));
-            let child_path = path_at(root_path, root, &idx);
-            out.action = Some(if child.is_dir() {
-                Action::Navigate(idx.clone())
-            } else {
-                Action::OpenFile(child_path)
-            });
+        }
+        if resp.clicked() && child.is_dir() {
+            out.action = Some(Action::Navigate(idx.clone()));
+        } else if !child.is_dir() && should_open_file(&resp, selected == Some(idx.as_slice())) {
+            out.action = Some(Action::OpenFile(path_at(root_path, root, &idx)));
         }
         item_context_menu(
             ui,
@@ -853,64 +895,46 @@ pub fn draw_top_items(
     }
 }
 
-pub fn draw_details(ui: &mut egui::Ui, info: Option<&Info>, out: &mut FrameOutput) {
+pub fn draw_details(
+    ui: &mut egui::Ui,
+    info: Option<&Info>,
+    interactive: bool,
+    out: &mut FrameOutput,
+) {
     let Some(info) = info else {
         ui.label(
             RichText::new(
-                "Passa il mouse sulla mappa o seleziona un elemento per vedere i dettagli.",
+                "Seleziona un file nella mappa o nell’elenco per vederne i dettagli. Per selezionare una cartella, usa il tasto destro.",
             )
             .size(12.0)
             .color(DIM),
         );
         return;
     };
-    let w = ui.available_width();
-
-    let (r1, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
-    ui.painter().circle_filled(
-        r1.left_center() + Vec2::new(6.0, 0.0),
-        5.0,
-        info.cat.color(),
-    );
-    ui.painter().text(
-        r1.left_center() + Vec2::new(18.0, 0.0),
-        Align2::LEFT_CENTER,
-        truncate(&info.name, fit_chars(w - 24.0, 13.0)),
-        sb(13.0),
-        TEXT,
-    );
-
-    let (r2, _) = ui.allocate_exact_size(Vec2::new(w, 15.0), Sense::hover());
-    ui.painter().text(
-        r2.left_center(),
-        Align2::LEFT_CENTER,
-        format!(
+    ui.add(Label::new(RichText::new(&info.name).font(sb(15.0))).truncate())
+        .on_hover_text(&info.name);
+    ui.label(RichText::new(pretty_size(info.size)).font(sb(19.0)));
+    ui.label(
+        RichText::new(format!(
             "{} · {} · {}%",
             if info.dir { "Cartella" } else { "File" },
-            info.cat.label().to_lowercase(),
+            info.cat.label(),
             fmt_pct(info.pct as f64)
-        ),
-        FontId::proportional(11.5),
-        DIM,
+        ))
+        .size(12.0)
+        .color(DIM),
     );
-    ui.painter().text(
-        r2.right_center(),
-        Align2::RIGHT_CENTER,
-        pretty_size(info.size),
-        sb(12.5),
-        TEXT,
-    );
-    ui.add_space(2.0);
-
-    let galley = ui
-        .painter()
-        .layout(info.path.clone(), FontId::proportional(11.0), DIM, w - 2.0);
-    let gh = galley.size().y;
-    let (r3, _) = ui.allocate_exact_size(Vec2::new(w, gh + 1.0), Sense::hover());
-    ui.painter().galley(r3.min, galley, Color32::WHITE);
-
+    ui.add(Label::new(RichText::new(&info.path).size(12.0).color(DIM)).truncate())
+        .on_hover_text(&info.path);
     ui.add_space(8.0);
-
+    if !interactive {
+        ui.label(
+            RichText::new("Seleziona l’elemento per accedere alle azioni.")
+                .size(12.0)
+                .color(DIM),
+        );
+        return;
+    }
     let labels = [
         if info.dir { "Entra" } else { "Apri" },
         if info.dir {
@@ -918,54 +942,29 @@ pub fn draw_details(ui: &mut egui::Ui, info: Option<&Info>, out: &mut FrameOutpu
         } else {
             "Copia file"
         },
-        "Mostra",
+        REVEAL_LABEL,
         "Copia percorso",
+        "Sposta nel Cestino…",
     ];
-    let widths: Vec<f32> = labels
-        .iter()
-        .map(|t| {
-            ui.painter()
-                .layout(
-                    t.to_string(),
-                    FontId::proportional(12.0),
-                    TEXT,
-                    f32::INFINITY,
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in labels.into_iter().enumerate() {
+            if ui
+                .add(
+                    Button::new(RichText::new(label).size(12.0).color(if i == 4 {
+                        RED
+                    } else {
+                        TEXT
+                    }))
+                    .fill(PANEL)
+                    .min_size(Vec2::new(0.0, 28.0)),
                 )
-                .size()
-                .x
-                + 22.0
-        })
-        .collect();
-    let mut rows: Vec<Vec<usize>> = vec![];
-    let mut cur: Vec<usize> = vec![];
-    let mut cur_w = 0.0f32;
-    for (i, bw) in widths.iter().enumerate() {
-        if cur_w + bw > w - 4.0 && !cur.is_empty() {
-            rows.push(std::mem::take(&mut cur));
-            cur_w = 0.0;
-        }
-        cur.push(i);
-        cur_w += bw + 6.0;
-    }
-    if !cur.is_empty() {
-        rows.push(cur);
-    }
-    let mut clicked: Option<usize> = None;
-    for row in rows {
-        ui.horizontal(|ui| {
-            for i in row {
-                let resp = ui.add(
-                    Button::new(RichText::new(labels[i]).size(12.0).color(TEXT))
-                        .fill(PANEL)
-                        .stroke(Stroke::new(1.0_f32, STROKE))
-                        .min_size(Vec2::new(widths[i], 26.0)),
-                );
-                if resp.clicked() {
-                    clicked = Some(i);
-                }
+                .clicked()
+            {
+                clicked = Some(i);
             }
-        });
-    }
+        }
+    });
     match clicked {
         Some(0) => {
             out.action = Some(if info.dir {
@@ -983,6 +982,7 @@ pub fn draw_details(ui: &mut egui::Ui, info: Option<&Info>, out: &mut FrameOutpu
         }
         Some(2) => reveal_in_file_manager(PathBuf::from(&info.path).as_path()),
         Some(3) => out.copy = Some(info.path.clone()),
+        Some(4) => out.delete = Some(info.clone()),
         _ => {}
     }
 }

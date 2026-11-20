@@ -1,4 +1,4 @@
-use crate::ui::theme::{sb, semi, ACCENT, ACCENT_2, CARD, DIM, STROKE};
+use crate::ui::theme::{sb, semi, ACCENT, ACCENT_2, BG, CARD, DIM, STROKE};
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
@@ -23,9 +23,8 @@ pub fn logo(ui: &mut egui::Ui, size: f32) {
 }
 
 pub fn accent_button(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> bool {
-    ui.add_enabled(
-        true,
-        Button::new(RichText::new(label).color(Color32::WHITE).size(13.0))
+    ui.add(
+        Button::new(RichText::new(label).color(BG).size(13.0))
             .fill(ACCENT)
             .min_size(min_size),
     )
@@ -73,24 +72,56 @@ pub fn paint_folder_icon(p: &egui::Painter, center: Pos2, color: Color32) {
     p.rect_filled(body, 2.0f32, color);
 }
 
-pub fn fit_chars(width: f32, font_size: f32) -> usize {
-    (((width - 10.0) / (font_size * 0.56)).max(3.0)) as usize
+pub fn line_galley(
+    p: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(0.0));
+    job.break_on_newline = false;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+pub fn cell_text(
+    p: &egui::Painter,
+    rect: Rect,
+    right_aligned: bool,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    if rect.width() <= 0.0 {
+        return;
+    }
+    let galley = line_galley(p, text, font, color, rect.width());
+    let x = if right_aligned {
+        rect.right() - galley.size().x
+    } else {
+        rect.left()
+    };
+    let y = rect.center().y - galley.size().y * 0.5;
+    p.with_clip_rect(rect)
+        .galley(Pos2::new(x, y), galley, color);
 }
 
 pub fn tile_text(
     p: &egui::Painter,
+    bounds: Rect,
     pos: Pos2,
     align: Align2,
     text: &str,
     font: FontId,
     color: Color32,
 ) {
-    p.text(
-        pos + Vec2::new(0.0, 1.0),
-        align,
-        text,
-        font.clone(),
-        Color32::from_black_alpha(130),
-    );
-    p.text(pos, align, text, font, color);
+    let p = p.with_clip_rect(bounds);
+    let width = bounds.right() - pos.x - 4.0;
+    let galley = line_galley(&p, text, font.clone(), color, width);
+    let position = align.anchor_size(pos, galley.size()).min;
+    let shadow = line_galley(&p, text, font, Color32::from_black_alpha(180), width);
+    p.galley(position + Vec2::new(0.0, 1.0), shadow, Color32::BLACK);
+    p.galley(position, galley, color);
 }
