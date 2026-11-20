@@ -30,12 +30,12 @@ Prefer numbers? Switch to the **List** view: every row has a **bar proportional 
 
 - **Click a folder** → zoom into it (even deep down, straight from the map)
 - **Click a file** → select it; **double-click** → open it with the default app
-- **Click a folder in the breadcrumb** to jump to it, use **Su** to go up one level, or open **…** to reach intermediate folders when the path is too long
+- **Click a folder in the breadcrumb** to jump to it, or use **Su** to go up one level. Long paths start at the current folder; scroll the breadcrumb horizontally to reach earlier folders.
 - **Right-click** → open, **copy the file** to paste it in Finder/Explorer (or anywhere), reveal in the file manager, copy its path, or move it to the Trash after confirming
 
 ## 📋 Always informed
 
-- **Riepilogo** shows details and actions for the selected item, a breakdown by file type, and the 7 heaviest items. It opens beside the results on wide windows and as its own view on smaller windows.
+- **Riepilogo** is open by default and shows details and actions for the selected item, a breakdown by file type, and the 7 heaviest items. It opens beside the results on wide windows and as its own view on smaller windows.
 - The **stats bar** sums up total size, number of files and folders, and how long the scan took
 - High-performance **parallel multi-threaded scanning** (`Rayon`): scans hundreds of thousands of files in seconds with instantaneous cancellation at any time.
 

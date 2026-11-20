@@ -115,7 +115,7 @@ impl Default for SpaceFileMap {
             sort_col: SortColumn::Size,
             sort_order: SortOrder::Descending,
             search_query: String::new(),
-            show_inspector: false,
+            show_inspector: true,
             inspector_tab: InspectorTab::default(),
             results_id: 0,
         }
@@ -306,7 +306,7 @@ impl SpaceFileMap {
         let node = node_at(root, &self.current);
         let mut jump = None;
         egui::TopBottomPanel::top("results_toolbar")
-            .default_height(82.0)
+            .default_height(90.0)
             .frame(
                 Frame::default()
                     .fill(PANEL)
@@ -342,9 +342,14 @@ impl SpaceFileMap {
                     let path_width =
                         (ui.available_width() - stat_width - ui.spacing().item_spacing.x - 2.0)
                             .max(40.0);
-                    if let Some(level) =
-                        Self::draw_breadcrumb(ui, root, &self.root_path, &self.current, path_width)
-                    {
+                    if let Some(level) = Self::draw_breadcrumb(
+                        ui,
+                        root,
+                        &self.root_path,
+                        &self.current,
+                        self.results_id,
+                        path_width,
+                    ) {
                         jump = Some(level);
                     }
                     ui.add(Label::new(RichText::new(stats).size(12.0).color(DIM)).truncate())
@@ -414,6 +419,7 @@ impl SpaceFileMap {
         root: &Node,
         root_path: &Path,
         current_path: &[usize],
+        results_id: u64,
         width: f32,
     ) -> Option<usize> {
         let depth = current_path.len();
@@ -426,100 +432,102 @@ impl SpaceFileMap {
                 .display()
                 .to_string()
         };
-        let text_width = |name: &str, font| {
-            ui.painter()
-                .layout_no_wrap(name.into(), font, TEXT)
-                .size()
-                .x
-        };
-        let current = nodes[depth];
-        let reserve = text_width(&current.name, sb(14.0)).clamp(72.0, 148.0);
+        let current = ui
+            .painter()
+            .layout_no_wrap(nodes[depth].name.clone(), sb(14.0), TEXT);
+        let current_width = current.size().x.ceil();
         let button_font = egui::TextStyle::Button.resolve(ui.style());
-        let gap = 8.0 + 2.0 * ui.spacing().item_spacing.x;
-        let padding = 2.0 * ui.spacing().button_padding.x + 2.0;
+        let separator = 8.0;
+        let gap = separator + 2.0 * ui.spacing().item_spacing.x;
+        let padding = 2.0 * ui.spacing().button_padding.x;
         let widths: Vec<_> = nodes[..depth]
             .iter()
-            .map(|node| (text_width(&node.name, button_font.clone()) + padding).clamp(32.0, 128.0))
+            .map(|node| {
+                let text =
+                    ui.painter()
+                        .layout_no_wrap(node.name.clone(), button_font.clone(), TEXT);
+                (text.size().x + padding).ceil().max(28.0)
+            })
             .collect();
-        let budget = width - reserve;
-        let fits_all = widths.iter().map(|w| w + gap).sum::<f32>() <= budget;
-        let (show_root, first_tail) = if fits_all {
-            (false, 0)
-        } else {
-            let mut remaining = budget - (32.0 + gap); // spazio per il menu «…»
-            let show_root = depth > 1 && widths[0] + gap <= remaining;
-            if show_root {
-                remaining -= widths[0] + gap;
+        let content_width = widths.iter().map(|w| w + gap).sum::<f32>() + current_width;
+        let end_offset = (content_width - width).max(0.0);
+        let draw_row = |ui: &mut egui::Ui| {
+            let mut jump = None;
+            for (level, &button_width) in widths.iter().enumerate() {
+                if ui
+                    .add_sized(
+                        [button_width, 28.0],
+                        Button::new(&nodes[level].name)
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .frame(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| {
+                        ui.label(full_path(level));
+                    })
+                    .clicked()
+                {
+                    jump = Some(level);
+                }
+                ui.add_sized([separator, 28.0], Label::new(RichText::new("›").color(DIM)));
             }
-            let mut first_tail = depth;
-            let first_hidden = usize::from(show_root);
-            while first_tail > first_hidden + 1 && widths[first_tail - 1] + gap <= remaining {
-                first_tail -= 1;
-                remaining -= widths[first_tail] + gap;
-            }
-            (show_root, first_tail)
+            ui.add_sized([current_width, 28.0], Label::new(current))
+                .on_hover_ui(|ui| {
+                    ui.label(full_path(depth));
+                });
+            jump
         };
 
-        let mut jump = None;
+        let row = egui::Layout::left_to_right(egui::Align::Center);
         ui.allocate_ui_with_layout(
-            Vec2::new(width, 28.0),
-            egui::Layout::left_to_right(egui::Align::Center),
+            Vec2::new(width, 36.0),
+            egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_min_width(width);
-                let separator = |ui: &mut egui::Ui| {
-                    ui.add_sized([8.0, 28.0], Label::new(RichText::new("›").color(DIM)));
-                };
-                let crumb = |ui: &mut egui::Ui, level: usize| {
-                    let clicked = ui
-                        .add_sized(
-                            [widths[level], 28.0],
-                            Button::new(&nodes[level].name).truncate().frame(false),
-                        )
-                        .on_hover_text(full_path(level))
-                        .clicked();
-                    separator(ui);
-                    clicked
-                };
-                if show_root && crumb(ui, 0) {
-                    jump = Some(0);
+                ui.set_min_height(36.0);
+                // Riallinea il finale quando cambia cartella o larghezza, senza annullare lo scroll manuale.
+                let anchor_id = ui.make_persistent_id("breadcrumb_anchor");
+                let anchor = (egui::Id::new((results_id, current_path)), width, end_offset);
+                let reset = ui.data_mut(|data| {
+                    let previous = data.get_temp::<(egui::Id, f32, f32)>(anchor_id);
+                    data.insert_temp(anchor_id, anchor);
+                    previous != Some(anchor)
+                });
+                if end_offset == 0.0 {
+                    return ui
+                        .allocate_ui_with_layout(Vec2::new(width, 28.0), row, draw_row)
+                        .inner;
                 }
-                if !fits_all {
-                    ui.menu_button("…", |ui| {
-                        ui.set_width(240.0);
-                        ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                            for (level, node) in nodes
-                                .iter()
-                                .enumerate()
-                                .take(first_tail)
-                                .skip(usize::from(show_root))
-                            {
-                                if ui
-                                    .add(Button::new(&node.name).truncate())
-                                    .on_hover_text(full_path(level))
-                                    .clicked()
-                                {
-                                    jump = Some(level);
-                                    ui.close();
-                                }
-                            }
-                        });
+                ui.style_mut().always_scroll_the_only_direction = true;
+                ui.visuals_mut().clip_rect_margin = 0.0;
+                let mut bar = egui::style::ScrollStyle::solid();
+                bar.bar_width = 5.0;
+                bar.bar_inner_margin = 1.0;
+                bar.bar_outer_margin = 1.0;
+                ui.spacing_mut().scroll = bar;
+                let salt = "breadcrumb_scroll";
+                let mut scroll = ScrollArea::horizontal()
+                    .id_salt(salt)
+                    .max_width(width)
+                    .min_scrolled_width(0.0)
+                    .max_height(36.0)
+                    .auto_shrink([false, true])
+                    .stick_to_right(true)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+                if reset {
+                    egui::scroll_area::State::default()
+                        .store(ui.ctx(), ui.make_persistent_id(salt));
+                    scroll = scroll.horizontal_scroll_offset(end_offset);
+                }
+                scroll
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(Vec2::new(content_width, 28.0), row, draw_row)
+                            .inner
                     })
-                    .response
-                    .on_hover_text("Mostra le cartelle nascoste nel percorso");
-                    separator(ui);
-                }
-                for level in first_tail..depth {
-                    if crumb(ui, level) {
-                        jump = Some(level);
-                    }
-                }
-                ui.add(
-                    Label::new(RichText::new(&current.name).font(sb(14.0)).color(TEXT)).truncate(),
-                )
-                .on_hover_text(full_path(depth));
+                    .inner
             },
-        );
-        jump
+        )
+        .inner
     }
 
     fn draw_footer(&self, ctx: &egui::Context) {
@@ -987,36 +995,36 @@ mod tests {
         )
     }
 
+    fn find_visible_label(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label && !text.galley.elided => {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                item.clip_rect
+                    .expand(0.5)
+                    .contains_rect(rect)
+                    .then(|| rect.center())
+            }
+            _ => None,
+        })
+    }
+
     fn visible_label(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
-        output
-            .shapes
-            .iter()
-            .find_map(|item| match &item.shape {
-                egui::Shape::Text(text) if text.galley.job.text == label && !text.galley.elided => {
-                    let rect = text.galley.rect.translate(text.pos.to_vec2());
-                    item.clip_rect
-                        .expand(0.5)
-                        .contains_rect(rect)
-                        .then(|| rect.center())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                let shapes: Vec<_> = output
-                    .shapes
-                    .iter()
-                    .filter_map(|item| match &item.shape {
-                        egui::Shape::Text(text) => Some((
-                            &text.galley.job.text,
-                            text.pos,
-                            text.galley.elided,
-                            item.clip_rect,
-                        )),
-                        _ => None,
-                    })
-                    .collect();
-                panic!("Etichetta assente o tagliata: {label}. {shapes:?}");
-            })
+        find_visible_label(output, label).unwrap_or_else(|| {
+            let shapes: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) => Some((
+                        &text.galley.job.text,
+                        text.pos,
+                        text.galley.elided,
+                        item.clip_rect,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            panic!("Etichetta assente o tagliata: {label}. {shapes:?}");
+        })
     }
 
     fn click(
@@ -1043,11 +1051,11 @@ mod tests {
             crate::ui::theme::install_fonts(&ctx);
             crate::ui::theme::install_theme(&ctx);
             let mut app = results();
+            app.show_inspector = false;
             let output = draw(&mut app, &ctx, width, vec![]);
             for label in [
                 "Sfoglia…",
                 "Analizza",
-                "Radice",
                 "Mappa",
                 "Elenco",
                 "Filtra per nome…",
@@ -1097,6 +1105,7 @@ mod tests {
         crate::ui::theme::install_fonts(&ctx);
         crate::ui::theme::install_theme(&ctx);
         let mut app = results();
+        app.show_inspector = false;
         app.mode = View::List;
         let width = 560.0;
         let output = draw(&mut app, &ctx, width, vec![]);
@@ -1117,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn long_breadcrumb_keeps_root_and_current_visible_and_hidden_folders_reachable() {
+    fn breadcrumb_starts_at_the_end_and_scrolls_back_to_earlier_folders() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
         crate::ui::theme::install_theme(&ctx);
@@ -1139,19 +1148,67 @@ mod tests {
 
         let width = 560.0;
         let output = draw(&mut app, &ctx, width, vec![]);
-        let root = visible_label(&output, "Radice");
-        let more = visible_label(&output, "…");
         let current = visible_label(&output, "Destinazione");
-        assert!(root.x < more.x && more.x < current.x);
+        assert!(visible_label(&output, "Archivi annuali").x < current.x);
+        assert!(find_visible_label(&output, "Radice").is_none());
+        visible_label(&output, "‹  Su");
 
-        click(&mut app, &ctx, width, more);
-        let output = draw(&mut app, &ctx, width, vec![]);
-        let hidden = visible_label(&output, "Produzione");
-        let output = click(&mut app, &ctx, width, hidden);
-        assert_eq!(app.current, [0]);
+        draw(
+            &mut app,
+            &ctx,
+            width,
+            vec![
+                egui::Event::PointerMoved(current),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, 1000.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut output = draw(&mut app, &ctx, width, vec![]);
+        for _ in 0..12 {
+            if find_visible_label(&output, "Radice").is_some() {
+                break;
+            }
+            output = draw(&mut app, &ctx, width, vec![]);
+        }
+        assert!(find_visible_label(&output, "Destinazione").is_none());
         let root = visible_label(&output, "Radice");
         click(&mut app, &ctx, width, root);
         assert!(app.current.is_empty());
+        draw(&mut app, &ctx, width, vec![]);
+
+        app.navigate(vec![0; 5]);
+        let output = draw(&mut app, &ctx, width, vec![]);
+        assert_eq!(visible_label(&output, "Destinazione").x, current.x);
+        let output = draw(&mut app, &ctx, 1180.0, vec![]);
+        let wider_root = visible_label(&output, "Radice");
+        assert!((wider_root.x - root.x).abs() <= 2.0);
+        visible_label(&output, "Destinazione");
+        let output = draw(
+            &mut app,
+            &ctx,
+            1180.0,
+            vec![egui::Event::PointerMoved(wider_root)],
+        );
+        assert_eq!(
+            output.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+    }
+
+    #[test]
+    fn inspector_is_open_by_default_in_both_layouts() {
+        for width in [560.0, 1180.0] {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install_fonts(&ctx);
+            crate::ui::theme::install_theme(&ctx);
+            let mut app = results();
+            let output = draw(&mut app, &ctx, width, vec![]);
+            let details = visible_label(&output, "Dettagli");
+            assert_eq!(details.x > width / 2.0, width >= SIDEBAR_MIN_WIDTH);
+        }
     }
 
     #[test]
