@@ -11,8 +11,10 @@ use crate::{
     ui::{
         components::{accent_button, card, indeterminate_bar, logo},
         theme::{sb, ACCENT, ACCENT_2, BG, CARD, DIM, PANEL, RED, STROKE, TEXT},
+        updates::Updates,
         views::{draw_composition, draw_details, draw_list, draw_map, draw_top_items, FrameOutput},
     },
+    updater::APP_VERSION,
 };
 use eframe::egui::{
     self, Button, Color32, Frame, Key, Label, Margin, RichText, ScrollArea, Stroke, TextEdit, Vec2,
@@ -28,7 +30,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SIDEBAR_MIN_WIDTH: f32 = 1030.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub struct SpaceFileMap {
     show_inspector: bool,
     inspector_tab: InspectorTab,
     results_id: u64,
+    scan_workers: Vec<thread::JoinHandle<()>>,
+    pub updates: Updates,
 }
 
 impl Default for SpaceFileMap {
@@ -118,6 +121,8 @@ impl Default for SpaceFileMap {
             show_inspector: true,
             inspector_tab: InspectorTab::default(),
             results_id: 0,
+            scan_workers: Vec::new(),
+            updates: Updates::default(),
         }
     }
 }
@@ -169,7 +174,7 @@ impl SpaceFileMap {
         self.receiver = Some(rx);
 
         let target_path = path.clone();
-        thread::spawn(move || {
+        self.scan_workers.push(thread::spawn(move || {
             let count = Arc::new(AtomicUsize::new(0));
             let current_path = Arc::new(RwLock::new(target_path.display().to_string()));
 
@@ -218,7 +223,7 @@ impl SpaceFileMap {
                 Err(e) => Message::Failed(format!("Impossibile leggere la cartella: {e}")),
             };
             let _ = tx.send(message);
-        });
+        }));
     }
 
     fn navigate(&mut self, path: Vec<usize>) {
@@ -695,6 +700,9 @@ impl SpaceFileMap {
 
 impl eframe::App for SpaceFileMap {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.updates.restarting() {
+            return;
+        }
         if let Some(rx) = &self.receiver {
             loop {
                 match rx.try_recv() {
@@ -943,6 +951,14 @@ impl eframe::App for SpaceFileMap {
         {
             self.navigate(self.current[..self.current.len() - 1].to_vec());
         }
+        self.scan_workers.retain(|worker| !worker.is_finished());
+        if !self.scan_workers.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        if self.pending_delete.is_none() {
+            self.updates
+                .draw(ctx, !self.busy && self.scan_workers.is_empty());
+        }
     }
 }
 
@@ -1053,6 +1069,7 @@ mod tests {
             let mut app = results();
             app.show_inspector = false;
             let output = draw(&mut app, &ctx, width, vec![]);
+            visible_label(&output, &format!("v{APP_VERSION}"));
             for label in [
                 "Sfoglia…",
                 "Analizza",

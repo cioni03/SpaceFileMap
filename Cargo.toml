@@ -11,6 +11,15 @@ rfd = "0.15"
 rayon = "1.10"
 trash = "5.4.0"
 open = "5.4.5"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "json"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+sha2 = "0.10"
+
+[dev-dependencies]
+sha2 = "0.10"
 
 [build-dependencies]
 winresource = "0.1"

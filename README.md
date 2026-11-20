@@ -5,7 +5,7 @@
 **See at a glance what's eating up your disk space.**
 
 A free, open-source app for **macOS, Windows and Linux**.
-No ads, no account, no data ever leaving your computer.
+No ads, no account. Scan data stays on your computer; the app checks GitHub for updates.
 
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-4C7DFF)
 ![License](https://img.shields.io/badge/license-MIT-2BD9C8)
@@ -53,9 +53,11 @@ Go to the [**Releases**](../../releases) page and pick the file for your system:
 |---|---|
 | macOS (Intel and Apple Silicon, universal) | `SpaceFileMap-x.y.z-macOS.dmg` |
 | Windows (x86_64) | `SpaceFileMap-x.y.z-Windows.exe` |
-| Linux | `SpaceFileMap-x.y.z-Linux.AppImage` |
+| Linux (x86_64) | `SpaceFileMap-x.y.z-Linux.AppImage` |
 
-On macOS, at first launch: right-click the app → **Open** (only needed once).
+The macOS app is not notarized and the Windows executable is unsigned. The app does not bypass system security checks.
+
+The footer shows the **installed** version. At startup, a background check looks for a newer compatible stable release on GitHub. The app works normally offline. **Salta questa versione** remembers the skipped tag on this computer; a later version is still offered. See [Release and update testing](docs/releases.md) for platform-specific behavior.
 
 ## ℹ️ Good to know
 
@@ -82,18 +84,7 @@ spacefilemap --install-menu
 spacefilemap --uninstall-menu
 ```
 
-Releases are built automatically by GitHub Actions whenever a `1.2.3` or `v1.2.3` tag is pushed: the app version is taken from the tag. All three builds must succeed before the release is published. Binaries are unsigned; the macOS build is not notarized.
-
-Commit and push `.github/workflows/release.yml` to the default branch **before** creating a new tag on that commit:
-
-```bash
-git tag v1.0.1
-git push origin v1.0.1
-```
-
-To create or retry a release, open **Actions → Release → Run workflow**, select the source branch and enter a version such as `1.2.3` or `v1.2.3`. If a matching tag exists, the workflow builds that tagged commit (the exact spelling takes priority). Otherwise it builds the selected branch's commit and creates the tag during publication, only after all three builds succeed. Every platform builds the same resolved commit. Enable GitHub Actions in repository settings and allow the release job's `contents: write` permission, including tag creation under any repository rulesets. No custom secrets are required: publishing uses the automatic `GITHUB_TOKEN`.
-
-If GitHub displays “This workflow does not exist”, open the repository's Actions page instead of an old workflow link and check that `release.yml` is present on GitHub's default branch. A tag push only runs workflows present in that tagged commit; pushing workflow changes does not rerun older tags automatically.
+To publish, use **Actions → Release → Run workflow** with a stable `X.Y.Z`. Select `dry_run` to build and verify all packages without creating a tag or release. See [Release and update testing](docs/releases.md) for setup and the two-version test procedure.
 
 Typography: [Inter](https://rsms.me/inter/) (SIL OFL 1.1), embedded in the binary.
 

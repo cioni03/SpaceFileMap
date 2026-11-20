@@ -5,6 +5,7 @@ mod platform;
 mod scanner;
 mod treemap;
 mod ui;
+mod updater;
 
 use eframe::egui;
 use platform::{install_context_menu, uninstall_context_menu, SERVICE_NAME};
@@ -30,6 +31,10 @@ fn main() -> eframe::Result {
     // `spacefilemap --install-menu` / `--uninstall-menu` gestiscono l'integrazione
     // nel menu contestuale anche da terminale.
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("--version") {
+        println!("SpaceFileMap {}", updater::APP_VERSION);
+        return Ok(());
+    }
     if arg.as_deref() == Some("--install-menu") {
         match install_context_menu() {
             Ok(()) => println!("Integrazione \"{SERVICE_NAME}\" installata."),
@@ -54,18 +59,28 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let (restart, prepared) = std::sync::mpsc::channel();
     eframe::run_native(
         "SpaceFileMap",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
             let mut app = SpaceFileMap::default();
+            app.updates.start(&cc.egui_ctx);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            app.updates.enable_install(restart);
             // `spacefilemap <cartella>` avvia subito l'analisi dell'argomento.
             if let Some(path) = arg {
                 app.start_scan(PathBuf::from(path));
             }
             Ok(Box::new(app))
         }),
-    )
+    )?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Ok(update) = prepared.try_recv() {
+        update.install();
+    }
+    Ok(())
 }

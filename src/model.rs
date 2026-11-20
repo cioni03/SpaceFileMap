@@ -411,7 +411,7 @@ mod tests {
         let f1 = Node::new_file("b.txt".into(), 100, Cat::Doc);
         let f2 = Node::new_file("a.zip".into(), 300, Cat::Archive);
         let f3 = Node::new_file("c.rs".into(), 50, Cat::Code);
-        let mut list = vec![&f1, &f2, &f3];
+        let mut list = [&f1, &f2, &f3];
 
         // Ordine per dimensione decrescente
         list.sort_by_key(|n| std::cmp::Reverse(n.size));
