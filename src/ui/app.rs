@@ -5,7 +5,7 @@ use crate::{
     },
     platform::{
         context_menu_installed, delete_to_trash, install_context_menu, open_file,
-        uninstall_context_menu,
+        uninstall_context_menu, HOME_SHORTCUTS,
     },
     scanner::{scan, ScanContext},
     ui::{
@@ -77,24 +77,7 @@ impl Default for SpaceFileMap {
                 .or_else(|_| std::env::var("USERPROFILE"))
                 .unwrap_or_else(|_| ".".into()),
         );
-        let mut quick = vec![("Home", home.clone())];
-        for (label, rel) in [
-            ("Scrivania", "Desktop"),
-            ("Documenti", "Documents"),
-            ("Download", "Downloads"),
-        ] {
-            let p = home.join(rel);
-            if p.is_dir() {
-                quick.push((label, p));
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let apps = PathBuf::from("/Applications");
-            if apps.is_dir() {
-                quick.push(("Applicazioni", apps));
-            }
-        }
+        let quick = quick_folders(&home);
         Self {
             root: None,
             root_path: home.clone(),
@@ -125,6 +108,21 @@ impl Default for SpaceFileMap {
             updates: Updates::default(),
         }
     }
+}
+
+fn quick_folders(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut quick = vec![("Home", home.to_path_buf())];
+    for (label, name) in HOME_SHORTCUTS {
+        let path = home.join(name);
+        // On macOS even checking metadata can trigger a privacy prompt. Don't
+        // touch these folders until the user explicitly asks to scan one.
+        if cfg!(target_os = "macos") || path.is_dir() {
+            quick.push((label, path));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    quick.push(("Applicazioni", PathBuf::from("/Applications")));
+    quick
 }
 
 impl SpaceFileMap {
@@ -567,6 +565,26 @@ impl SpaceFileMap {
                 ui.horizontal(|ui| {
                     if self.busy {
                         ui.add(egui::Spinner::new().size(14.0));
+                    }
+                    if let Some(skipped) = self
+                        .root
+                        .as_ref()
+                        .map(|root| root.stats().skipped)
+                        .filter(|&count| count > 0)
+                    {
+                        let mut help = format!(
+                            "Elementi non analizzati: {}. Le dimensioni si riferiscono solo agli elementi letti.",
+                            pretty_count(skipped),
+                        );
+                        if cfg!(target_os = "macos") {
+                            help.push_str("\nPer analizzare Scrivania, Documenti o Download, seleziona la cartella direttamente.");
+                        }
+                        ui.label(
+                            RichText::new("Analisi parziale")
+                                .size(11.5)
+                                .color(Color32::from_rgb(244, 190, 110)),
+                        )
+                        .on_hover_text(help);
                     }
                     let version = format!("v{APP_VERSION}");
                     let version_width = ui
@@ -1365,6 +1383,46 @@ mod tests {
         let cancel = visible_label(&output, "Annulla");
         click(&mut app, &ctx, width, cancel);
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn partial_scan_warning_remains_visible_after_status_expires() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        crate::ui::theme::install_theme(&ctx);
+        let mut app = SpaceFileMap {
+            root: Some(Node::new_dir(
+                "Radice".into(),
+                0,
+                vec![],
+                Stats {
+                    skipped: 2,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let output = draw(&mut app, &ctx, 560.0, vec![]);
+        visible_label(&output, "Analisi parziale");
+        visible_label(&output, &format!("v{APP_VERSION}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_quick_folders_do_not_require_filesystem_access() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("missing-home");
+        let quick = quick_folders(&home);
+        assert_eq!(
+            quick,
+            vec![
+                ("Home", home.clone()),
+                ("Scrivania", home.join("Desktop")),
+                ("Documenti", home.join("Documents")),
+                ("Download", home.join("Downloads")),
+                ("Applicazioni", PathBuf::from("/Applications")),
+            ]
+        );
     }
 
     #[test]

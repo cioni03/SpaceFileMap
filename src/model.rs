@@ -81,6 +81,7 @@ pub struct Stats {
     pub by_cat: [u64; 8],
     pub files: u64,
     pub dirs: u64,
+    pub skipped: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +293,7 @@ pub fn path_at(root_path: &Path, root: &Node, idx: &[usize]) -> PathBuf {
 pub fn subtract_stats(stats: &mut Stats, other: &Stats) {
     stats.files = stats.files.saturating_sub(other.files);
     stats.dirs = stats.dirs.saturating_sub(other.dirs);
+    stats.skipped = stats.skipped.saturating_sub(other.skipped);
     for c in 0..8 {
         stats.by_cat[c] = stats.by_cat[c].saturating_sub(other.by_cat[c]);
     }
@@ -396,6 +398,7 @@ mod tests {
                 files: 1,
                 dirs: 1,
                 by_cat: [0, 0, 0, 0, 0, 50, 0, 0],
+                ..Stats::default()
             },
         );
         assert_eq!(node_at(&root, &[]).name, "root");
@@ -438,6 +441,7 @@ mod tests {
                 by_cat: [0, 0, 70, 0, 0, 0, 0, 30],
                 files: 2,
                 dirs: 1,
+                ..Stats::default()
             },
         );
         remove_child(&mut root, &[0]);

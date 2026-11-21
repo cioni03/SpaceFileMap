@@ -1,5 +1,11 @@
 use std::{path::Path, process::Command};
 
+pub const HOME_SHORTCUTS: [(&str, &str); 3] = [
+    ("Scrivania", "Desktop"),
+    ("Documenti", "Documents"),
+    ("Download", "Downloads"),
+];
+
 /// Apre il file o la cartella con l'applicazione predefinita di sistema in background.
 pub fn open_file(path: &Path) -> std::io::Result<()> {
     open::that_detached(path)
@@ -64,20 +70,10 @@ pub const PASTE_HINT: &str = {
 pub fn copy_file_to_clipboard(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
-        // Passaggio sicuro dell'argomento via argv (nessun rischio di escaping/injection).
-        Command::new("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "tell application \"Finder\" to set the clipboard to (POSIX file (item 1 of argv) as alias)",
-                "-e",
-                "end run",
-            ])
-            .arg(path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // Scrive un URL file in NSPasteboard senza inviare Apple Events a Finder.
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set().file_list(&[path]))
+            .is_ok()
     }
     #[cfg(target_os = "windows")]
     {

@@ -3115,6 +3115,7 @@ dependencies = [
 name = "spacefilemap"
 version = "1.0.0"
 dependencies = [
+ "arboard",
  "eframe",
  "open",
  "rayon",

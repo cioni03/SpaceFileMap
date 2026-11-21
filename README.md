@@ -70,6 +70,7 @@ The footer shows the **installed** version. At startup, a background check looks
 - The reported space is the sum of the files' logical sizes (APFS clones, compression and sparse files may differ from what Finder reports as "used")
 - Symbolic links are never followed: no double counting
 - Scanning protected folders on macOS may require Full Disk Access for the app
+- Broad scans on macOS skip Desktop, Documents and Downloads inside your Home folder to avoid unsolicited permission prompts. Select one of those folders directly to scan it. If items are skipped or unreadable, the footer marks the results as partial.
 
 ---
 
