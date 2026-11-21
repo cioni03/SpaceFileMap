@@ -125,6 +125,13 @@ fn quick_folders(home: &Path) -> Vec<(&'static str, PathBuf)> {
     quick
 }
 
+fn scan_error(error: &std::io::Error) -> String {
+    if cfg!(target_os = "macos") && error.kind() == std::io::ErrorKind::PermissionDenied {
+        return "Accesso negato. Riprova selezionando la cartella con «Sfoglia…». Se il problema continua, verifica i permessi di SpaceFileMap in Impostazioni di Sistema → Privacy e Sicurezza → File e cartelle.".into();
+    }
+    format!("Impossibile leggere la cartella: {error}")
+}
+
 impl SpaceFileMap {
     pub fn cancel_scan(&mut self) {
         if let Some(token) = self.cancel_token.take() {
@@ -149,16 +156,13 @@ impl SpaceFileMap {
             token.store(true, Ordering::Relaxed);
         }
 
-        // Espande "~" e rende il percorso assoluto, cosi' breadcrumb,
-        // Finder e copia-incolla funzionano sempre.
+        // Espande "~" senza leggere la cartella dal thread della UI.
         let mut path = path;
         if let Some(rest) = path.display().to_string().strip_prefix("~/") {
             if let Ok(home) = std::env::var("HOME") {
                 path = Path::new(&home).join(rest);
             }
         }
-        path = path.canonicalize().unwrap_or(path);
-
         let cancel_token = Arc::new(AtomicBool::new(false));
         self.cancel_token = Some(cancel_token.clone());
         self.busy = true;
@@ -171,8 +175,23 @@ impl SpaceFileMap {
         let (tx, rx): (Sender<Message>, Receiver<Message>) = mpsc::channel();
         self.receiver = Some(rx);
 
-        let target_path = path.clone();
+        // Una scansione annullata può essere ancora bloccata da un prompt
+        // di macOS. Non iniziare un secondo accesso finché non è terminata.
+        let previous_workers = std::mem::take(&mut self.scan_workers);
         self.scan_workers.push(thread::spawn(move || {
+            for worker in previous_workers {
+                let _ = worker.join();
+            }
+            if cancel_token.load(Ordering::Relaxed) {
+                return;
+            }
+            let target_path = match path.canonicalize() {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = tx.send(Message::Failed(scan_error(&error)));
+                    return;
+                }
+            };
             let count = Arc::new(AtomicUsize::new(0));
             let current_path = Arc::new(RwLock::new(target_path.display().to_string()));
 
@@ -218,7 +237,7 @@ impl SpaceFileMap {
                 }
                 Ok(_) => Message::Failed("Inserisci una cartella, non un file.".into()),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Message::Cancelled,
-                Err(e) => Message::Failed(format!("Impossibile leggere la cartella: {e}")),
+                Err(e) => Message::Failed(scan_error(&e)),
             };
             let _ = tx.send(message);
         }));
@@ -856,6 +875,7 @@ impl eframe::App for SpaceFileMap {
                                 self.status =
                                     format!("{} elementi analizzati", pretty_count(count as u64));
                                 self.status_at = Some(Instant::now());
+                                self.path_input = root_path.display().to_string();
                                 self.root = Some(root);
                                 self.root_path = root_path;
                                 self.current.clear();
@@ -896,7 +916,7 @@ impl eframe::App for SpaceFileMap {
                     .dropped_files
                     .iter()
                     .filter_map(|f| f.path.clone())
-                    .find(|p| p.is_dir())
+                    .find(|p| cfg!(target_os = "macos") || p.is_dir())
             });
             if let Some(path) = dropped {
                 self.start_scan(path);
@@ -939,9 +959,8 @@ impl eframe::App for SpaceFileMap {
                                 if ui.button("Chiudi").clicked() {
                                     self.error = None;
                                 }
-                                ui.add(Label::new(RichText::new(&message).size(12.5)).truncate())
-                                    .on_hover_text(&message);
                             });
+                            ui.add(Label::new(RichText::new(&message).size(12.5)).wrap());
                         });
                     ui.add_space(10.0);
                 }
@@ -1099,6 +1118,15 @@ impl eframe::App for SpaceFileMap {
 mod tests {
     use super::*;
     use crate::model::{Cat, Stats};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn denied_scan_explains_how_to_select_the_folder_or_check_permissions() {
+        let message = scan_error(&std::io::ErrorKind::PermissionDenied.into());
+        assert!(message.contains("Sfoglia…"));
+        assert!(message.contains("File e cartelle"));
+        assert!(!scan_error(&std::io::ErrorKind::NotFound.into()).contains("File e cartelle"));
+    }
 
     fn results() -> SpaceFileMap {
         let folder = Node::new_dir(
@@ -1383,6 +1411,33 @@ mod tests {
         let cancel = visible_label(&output, "Annulla");
         click(&mut app, &ctx, width, cancel);
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn quick_folder_click_scans_directly() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        crate::ui::theme::install_theme(&ctx);
+        let temp = tempfile::tempdir().unwrap();
+        let desktop = temp.path().join("Desktop");
+        std::fs::create_dir(&desktop).unwrap();
+        std::fs::write(desktop.join("esempio.txt"), b"esempio").unwrap();
+        let mut app = SpaceFileMap {
+            quick: vec![
+                ("Home", temp.path().to_path_buf()),
+                ("Scrivania", desktop.clone()),
+            ],
+            ..Default::default()
+        };
+        let width = 560.0;
+        let output = draw(&mut app, &ctx, width, vec![]);
+        let shortcut = visible_label(&output, "Scrivania");
+        click(&mut app, &ctx, width, shortcut);
+        assert!(app.busy);
+        app.scan_workers.pop().unwrap().join().unwrap();
+        draw(&mut app, &ctx, width, vec![]);
+        assert_eq!(app.root_path, desktop.canonicalize().unwrap());
+        assert_eq!(app.root.as_ref().unwrap().file_count(), 1);
     }
 
     #[test]

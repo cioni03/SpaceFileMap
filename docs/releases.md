@@ -9,6 +9,12 @@
 
 I nomi degli asset (`SpaceFileMap-macOS.dmg`, `SpaceFileMap-Windows.exe`, `SpaceFileMap-Linux.AppImage`) restano uguali tra le release per i link GitHub `/releases/latest/download/` del README. Tag e metadati dei pacchetti riportano la versione. L’updater riconosce anche i precedenti nomi con versione.
 
+### Firma macOS e permessi delle cartelle
+
+Per far riconoscere a macOS la stessa app tra due release, firma entrambe con un certificato **Developer ID Application** dello stesso team, mantenendo il bundle ID `io.github.spacefilemap`. Esporta il certificato con la chiave privata in un `.p12` protetto da password. Configura i segreti Actions `MACOS_CERTIFICATE_P12_BASE64` (il `.p12` codificato in base64) e `MACOS_CERTIFICATE_PASSWORD`. Il workflow importa il certificato in un portachiavi temporaneo, firma e verifica il bundle prima di creare il DMG. Senza i due segreti usa una firma ad hoc: macOS può richiedere nuovamente il consenso dopo un aggiornamento. La firma non è una notarizzazione.
+
+Per collaudare l’accesso, copia il bundle in Applicazioni e aprilo dal Finder. Premi **Scrivania**: deve partire l’analisi senza aprire il selettore, salvo l’eventuale richiesta di accesso di macOS. Poi ripeti con **Aggiorna** e dopo aver riaperto l’app. Verifica anche che annullare **Sfoglia…** non avvii analisi e che una scansione della Home non chieda l’accesso a Scrivania, Documenti o Download. Se il servizio Finder era stato attivato con una versione precedente, rimuovilo e riattivalo dall’app prima di provarlo. Per verificare il mantenimento del consenso dopo un aggiornamento, usa due pacchetti firmati con la stessa identità.
+
 ## Installazione: cosa è supportato
 
 | Piattaforma | Comportamento |

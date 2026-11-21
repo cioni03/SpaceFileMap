@@ -172,6 +172,30 @@ pub fn context_menu_installed() -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn finder_service_script(exe: &Path) -> Result<String, String> {
+    let quote = |path: &Path| {
+        path.to_str()
+            .map(|path| format!("'{}'", path.replace('\'', "'\\''")))
+            .ok_or_else(|| "Percorso dell'app non valido.".to_owned())
+    };
+    let bundle = exe.parent().and_then(|parent| {
+        let contents = parent.parent()?;
+        let app = contents.parent()?;
+        (parent.ends_with("MacOS")
+            && contents.ends_with("Contents")
+            && app.extension().is_some_and(|ext| ext == "app"))
+        .then_some(app)
+    });
+    // Non sondare la cartella da Automator: l'accesso spetta all'app.
+    // -n consegna --args anche quando una finestra di SpaceFileMap è già aperta.
+    let script = match bundle {
+        Some(app) => format!("/usr/bin/open -n -a {} --args \"$folder\"", quote(app)?),
+        None => format!("{} \"$folder\" &", quote(exe)?),
+    };
+    Ok(format!("for folder in \"$@\"; do\n  {script}\ndone\n"))
+}
+
+#[cfg(target_os = "macos")]
 pub fn install_context_menu() -> Result<(), String> {
     let Some(root) = service_root() else {
         return Err("Variabile HOME non disponibile.".into());
@@ -186,10 +210,7 @@ pub fn install_context_menu() -> Result<(), String> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>NSServices</key>\n<array><dict>\n<key>NSMenuItem</key><dict><key>default</key><string>{SERVICE_NAME}</string></dict>\n<key>NSMessage</key><string>runWorkflowAsService</string>\n<key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>\n<key>NSSendFileTypes</key><array><string>public.folder</string></array>\n</dict></array>\n</dict>\n</plist>\n"
     );
 
-    let script = format!(
-        "for folder in \"$@\"; do\n  [ -d \"$folder\" ] || continue\n  \"{}\" \"$folder\" &\ndone\n",
-        exe.display()
-    );
+    let script = finder_service_script(&exe)?;
     let wflow = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>AMApplicationBuild</key><string>521.1</string>\n<key>AMApplicationVersion</key><string>2.10</string>\n<key>AMDocumentVersion</key><string>2</string>\n<key>actions</key>\n<array><dict>\n<key>action</key>\n<dict>\n<key>AMAccepts</key><dict><key>Container</key><string>List</string><key>Optional</key><true/><key>Types</key><array><string>com.apple.cocoa.path</string></array></dict>\n<key>AMActionVersion</key><string>2.0.3</string>\n<key>AMApplication</key><array><string>Automator</string></array>\n<key>ActionBundlePath</key><string>/System/Library/Automator/Run Shell Script.action</string>\n<key>ActionName</key><string>Run Shell Script</string>\n<key>ActionParameters</key>\n<dict>\n<key>COMMAND_STRING</key><string>{}</string>\n<key>CheckedForUserDefaultShell</key><true/>\n<key>inputMethod</key><integer>1</integer>\n<key>shell</key><string>/bin/bash</string>\n<key>source</key><string></string>\n</dict>\n<key>BundleIdentifier</key><string>com.apple.RunShellScript</string>\n<key>CFBundleVersion</key><string>2.0.3</string>\n<key>CanShowSelectedItemsWhenRun</key><false/>\n<key>CanShowWhenRun</key><true/>\n<key>Category</key><array><string>AMCategoryUtilities</string></array>\n<key>Class Name</key><string>RunShellScriptAction</string>\n<key>InputUUID</key><string>11111111-2222-3333-4444-555555555555</string>\n<key>OutputUUID</key><string>66666666-7777-8888-9999-000000000000</string>\n<key>UUID</key><string>ABCDEF12-3456-7890-ABCD-EF1234567890</string>\n<key>UnlockPlugin</key><false/>\n<key>arguments</key><dict/>\n<key>isViewVisible</key><integer>1</integer>\n<key>location</key><string>309.500000:253.000000</string>\n<key>nibPath</key><string>/System/Library/Automator/Run Shell Script.action/Contents/Resources/English.lproj/main.nib</string>\n</dict>\n<key>isViewVisible</key><integer>1</integer>\n</dict></array>\n<key>connectors</key><dict/>\n<key>workflowMetaData</key>\n<dict>\n<key>serviceApplicationBundleID</key><string>com.apple.finder</string>\n<key>serviceApplicationPath</key><string>/System/Library/CoreServices/Finder.app</string>\n<key>serviceInputTypeIdentifier</key><string>com.apple.Automator.fileSystemObject.folder</string>\n<key>serviceOutputTypeIdentifier</key><string>com.apple.Automator.nothing</string>\n<key>serviceProcessesInput</key><integer>0</integer>\n<key>workflowTypeIdentifier</key><string>com.apple.Automator.servicesMenu</string>\n</dict>\n</dict>\n</plist>\n",
         xml_escape(&script)
@@ -332,6 +353,17 @@ mod tests {
     #[test]
     fn test_reveal_label_non_empty() {
         assert!(!REVEAL_LABEL.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_service_launches_bundle_without_probing_selected_folder() {
+        let exe = Path::new("/Applications/Sam's SpaceFileMap.app/Contents/MacOS/SpaceFileMap");
+        let script = finder_service_script(exe).unwrap();
+        assert_eq!(
+            script,
+            "for folder in \"$@\"; do\n  /usr/bin/open -n -a '/Applications/Sam'\\''s SpaceFileMap.app' --args \"$folder\"\ndone\n"
+        );
     }
 
     #[test]

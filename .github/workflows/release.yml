@@ -108,6 +108,9 @@ jobs:
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package macOS DMG
         if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
           mkdir -p dist/staging/SpaceFileMap.app/Contents/MacOS dist/staging/SpaceFileMap.app/Contents/Resources
           cp target/release/spacefilemap dist/staging/SpaceFileMap.app/Contents/MacOS/SpaceFileMap
@@ -115,9 +118,44 @@ jobs:
           cat > dist/staging/SpaceFileMap.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict><key>CFBundleExecutable</key><string>SpaceFileMap</string><key>CFBundleIdentifier</key><string>io.github.spacefilemap</string><key>CFBundleName</key><string>SpaceFileMap</string><key>CFBundleIconFile</key><string>SpaceFileMap</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>${VERSION}</string><key>CFBundleVersion</key><string>${VERSION}</string></dict></plist>
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>SpaceFileMap</string>
+            <key>CFBundleIdentifier</key><string>io.github.spacefilemap</string>
+            <key>CFBundleName</key><string>SpaceFileMap</string>
+            <key>CFBundleIconFile</key><string>SpaceFileMap</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>NSDesktopFolderUsageDescription</key><string>SpaceFileMap legge la Scrivania per calcolare lo spazio occupato dai file.</string>
+            <key>NSDocumentsFolderUsageDescription</key><string>SpaceFileMap legge Documenti per calcolare lo spazio occupato dai file.</string>
+            <key>NSDownloadsFolderUsageDescription</key><string>SpaceFileMap legge Download per calcolare lo spazio occupato dai file.</string>
+          </dict>
+          </plist>
           EOF
-          plutil -lint dist/staging/SpaceFileMap.app/Contents/Info.plist
+          APP=dist/staging/SpaceFileMap.app
+          plutil -lint "$APP/Contents/Info.plist"
+          if [[ -n "$MACOS_CERTIFICATE_P12_BASE64" && -n "$MACOS_CERTIFICATE_PASSWORD" ]]; then
+            SIGNING_DIR="$(mktemp -d "$RUNNER_TEMP/spacefilemap-signing.XXXXXX")"
+            KEYCHAIN="$SIGNING_DIR/signing.keychain-db"
+            trap 'security delete-keychain "$KEYCHAIN" 2>/dev/null || true; rm -f "$SIGNING_DIR/certificate.p12"; rmdir "$SIGNING_DIR"' EXIT
+            KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+            printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 -D > "$SIGNING_DIR/certificate.p12"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security import "$SIGNING_DIR/certificate.p12" -k "$KEYCHAIN" \
+              -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            codesign --force --sign "Developer ID Application" --keychain "$KEYCHAIN" \
+              --options runtime --timestamp "$APP"
+          elif [[ -n "$MACOS_CERTIFICATE_P12_BASE64" || -n "$MACOS_CERTIFICATE_PASSWORD" ]]; then
+            echo "::error::Configure both macOS signing secrets or neither."
+            exit 1
+          else
+            echo "::warning::Using ad hoc signing; macOS may ask for folder access again after an update."
+            codesign --force --sign - "$APP"
+          fi
+          codesign --verify --strict --all-architectures "$APP"
           hdiutil create -volname SpaceFileMap -srcfolder dist/staging -ov -format UDZO dist/SpaceFileMap-macOS.dmg
       - name: Package Windows executable
         if: runner.os == 'Windows'
