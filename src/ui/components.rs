@@ -1,23 +1,31 @@
-use crate::ui::theme::{sb, semi, ACCENT, ACCENT_2, BG, CARD, DIM, STROKE};
+use crate::ui::theme::{sb, ACCENT, BG, CARD, DIM, STROKE};
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 
 pub fn logo(ui: &mut egui::Ui, size: f32) {
+    let id = egui::Id::new("spacefilemap-logo");
+    let texture = ui
+        .ctx()
+        .data(|data| data.get_temp::<egui::TextureHandle>(id));
+    let texture = texture.unwrap_or_else(|| {
+        let icon = crate::window_icon();
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        );
+        let texture = ui
+            .ctx()
+            .load_texture("SpaceFileMap", image, egui::TextureOptions::LINEAR);
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, texture.clone()));
+        texture
+    });
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    let radius = size * 0.28;
-    p.rect_filled(rect, radius, ACCENT);
-    p.circle_filled(
-        rect.right_bottom() - Vec2::new(size * 0.18, size * 0.18),
-        size * 0.11,
-        ACCENT_2,
-    );
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "S",
-        FontId::new(size * 0.52, semi()),
+    ui.painter().image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
 }

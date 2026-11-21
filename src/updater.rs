@@ -100,12 +100,14 @@ fn select(
     }
     let suffix = asset_suffix(os, arch)?;
     let release_url = format!("https://github.com/{REPOSITORY}/releases/tag/{tag}");
-    let name = format!("SpaceFileMap-{}-{suffix}", tag.trim_start_matches('v'));
-    let expected_url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
+    // Stable names support GitHub's /releases/latest/download links.
+    let name = format!("SpaceFileMap-{suffix}");
+    let legacy_name = format!("SpaceFileMap-{}-{suffix}", tag.trim_start_matches('v'));
+    let download_base = format!("https://github.com/{REPOSITORY}/releases/download/{tag}");
     let _asset = release.assets.into_iter().find(|asset| {
-        asset.name == name
+        (asset.name == name || asset.name == legacy_name)
             && asset.state == "uploaded"
-            && asset.browser_download_url == expected_url
+            && asset.browser_download_url == format!("{download_base}/{}", asset.name)
             && (1..=MAX_ASSET).contains(&asset.size)
     })?;
     Some(Update {
@@ -310,6 +312,20 @@ mod tests {
         let mut r = release("v2.0.0", "Linux.AppImage");
         r.assets[0].browser_download_url = "https://example.org/file".into();
         assert!(linux(r, None).is_none());
+    }
+
+    #[test]
+    fn accepts_stable_download_name_only_at_the_expected_tag_url() {
+        let mut r = release("v2.0.0", "Linux.AppImage");
+        r.assets[0].name = "SpaceFileMap-Linux.AppImage".into();
+        assert!(linux(r, None).is_none());
+        let mut r = release("v2.0.0", "Linux.AppImage");
+        r.assets[0].name = "SpaceFileMap-Linux.AppImage".into();
+        r.assets[0].browser_download_url = format!(
+            "https://github.com/{REPOSITORY}/releases/download/v2.0.0/{}",
+            r.assets[0].name
+        );
+        assert!(linux(r, None).is_some());
     }
 
     #[test]

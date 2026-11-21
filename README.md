@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🗺️ SpaceFileMap
+<img src="assets/icon.png" width="120" height="120" alt="SpaceFileMap app icon">
+
+# SpaceFileMap
 
 **See at a glance what's eating up your disk space.**
 
@@ -9,6 +11,8 @@ No ads, no account. Scan data stays on your computer; the app checks GitHub for 
 
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-4C7DFF)
 ![License](https://img.shields.io/badge/license-MIT-2BD9C8)
+
+[Download the latest release](#download)
 
 </div>
 
@@ -45,15 +49,17 @@ Prefer numbers? Switch to the **List** view: every row has a **bar proportional 
 - Use the **shortcuts** on the welcome screen (Home, Documents, Downloads…)
 - Add **"Open folder with SpaceFileMap"** to your right-click menu: from then on, wherever you are, one click puts that folder on the map
 
-## ⬇️ Download
+## Download
 
-Go to the [**Releases**](../../releases) page and pick the file for your system:
+Download the package for your system. These links follow the [**latest stable release**](https://github.com/cioni03/SpaceFileMap/releases/latest).
 
-| System | File |
+| System | Download |
 |---|---|
-| macOS (Intel and Apple Silicon, universal) | `SpaceFileMap-x.y.z-macOS.dmg` |
-| Windows (x86_64) | `SpaceFileMap-x.y.z-Windows.exe` |
-| Linux (x86_64) | `SpaceFileMap-x.y.z-Linux.AppImage` |
+| macOS (Intel and Apple Silicon, universal) | [Download DMG](https://github.com/cioni03/SpaceFileMap/releases/latest/download/SpaceFileMap-macOS.dmg) |
+| Windows (x86_64) | [Download EXE](https://github.com/cioni03/SpaceFileMap/releases/latest/download/SpaceFileMap-Windows.exe) |
+| Linux (x86_64) | [Download AppImage](https://github.com/cioni03/SpaceFileMap/releases/latest/download/SpaceFileMap-Linux.AppImage) |
+
+If the latest release predates these direct links, download its versioned files from the [release page](https://github.com/cioni03/SpaceFileMap/releases/latest).
 
 The macOS app is not notarized and the Windows executable is unsigned. The app does not bypass system security checks.
 

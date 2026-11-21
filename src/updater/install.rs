@@ -119,7 +119,10 @@ mod linux {
                 .and_then(parse_digest)
                 .ok_or("SHA-256 non disponibile")?;
             let metadata = target.check_identity()?;
-            let parent = target.path.parent().ok_or("Percorso dell’AppImage non valido")?;
+            let parent = target
+                .path
+                .parent()
+                .ok_or("Percorso dell’AppImage non valido")?;
             let stage = tempfile::Builder::new()
                 .prefix(".spacefilemap-update-")
                 .tempdir_in(parent)?;

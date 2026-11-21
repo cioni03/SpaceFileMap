@@ -7,6 +7,8 @@
 3. Per pubblicare davvero, esegui il workflow con **dry_run** disattivato. Le tre build usano lo stesso commit, impostano la versione in `Cargo.toml` e nella sola voce `spacefilemap` di `Cargo.lock` e compilano con `--locked`. Il branch e le versioni delle dipendenze non vengono modificati. Il checkout non usa Tauri: non ci sono configurazioni Tauri da aggiornare.
 4. Solo dopo il successo di tutti i pacchetti, il workflow crea la bozza `v1.2.3`, carica i tre pacchetti e `SHA256SUMS.txt`, poi la pubblica come release stabile più recente. GitHub crea il tag sul commit della build se non esiste. Usa versioni crescenti. Il workflow non sovrascrive release o bozze: in caso di upload interrotto, controlla la bozza rimasta e rimuovila prima di riprovare. Non rimuovere tag o release già pubblicati per riutilizzare un numero.
 
+I nomi degli asset (`SpaceFileMap-macOS.dmg`, `SpaceFileMap-Windows.exe`, `SpaceFileMap-Linux.AppImage`) restano uguali tra le release per i link GitHub `/releases/latest/download/` del README. Tag e metadati dei pacchetti riportano la versione. L’updater riconosce anche i precedenti nomi con versione.
+
 ## Installazione: cosa è supportato
 
 | Piattaforma | Comportamento |

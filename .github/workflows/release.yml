@@ -99,7 +99,9 @@ jobs:
             target/aarch64-apple-darwin/release/spacefilemap \
             target/x86_64-apple-darwin/release/spacefilemap \
             -output target/release/spacefilemap
-          lipo -verify_arch arm64 x86_64 target/release/spacefilemap
+          ARCHS="$(lipo -archs target/release/spacefilemap)"
+          echo "Built architectures: $ARCHS"
+          [[ " $ARCHS " == *" arm64 "* && " $ARCHS " == *" x86_64 "* ]]
           test "$(target/release/spacefilemap --version)" = "SpaceFileMap $VERSION"
       - name: Build executable (Windows/Linux)
         if: runner.os != 'macOS'
@@ -116,7 +118,7 @@ jobs:
           <plist version="1.0"><dict><key>CFBundleExecutable</key><string>SpaceFileMap</string><key>CFBundleIdentifier</key><string>io.github.spacefilemap</string><key>CFBundleName</key><string>SpaceFileMap</string><key>CFBundleIconFile</key><string>SpaceFileMap</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>${VERSION}</string><key>CFBundleVersion</key><string>${VERSION}</string></dict></plist>
           EOF
           plutil -lint dist/staging/SpaceFileMap.app/Contents/Info.plist
-          hdiutil create -volname SpaceFileMap -srcfolder dist/staging/SpaceFileMap.app -ov -format UDZO "dist/SpaceFileMap-${VERSION}-macOS.dmg"
+          hdiutil create -volname SpaceFileMap -srcfolder dist/staging -ov -format UDZO dist/SpaceFileMap-macOS.dmg
       - name: Package Windows executable
         if: runner.os == 'Windows'
         run: |
@@ -124,7 +126,7 @@ jobs:
           if ($exe.VersionInfo.ProductVersion -ne $env:VERSION -or $exe.VersionInfo.FileVersion -ne $env:VERSION) {
             throw "Executable version does not match $env:VERSION"
           }
-          Copy-Item $exe.FullName "dist/SpaceFileMap-$env:VERSION-Windows.exe"
+          Copy-Item $exe.FullName "dist/SpaceFileMap-Windows.exe"
       - name: Package Linux AppImage
         if: runner.os == 'Linux'
         run: |
@@ -137,16 +139,16 @@ jobs:
           chmod +x dist/AppDir/AppRun
           curl --fail --location --retry 3 -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           chmod +x linuxdeploy
-          APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT="SpaceFileMap-${VERSION}-Linux.AppImage" ./linuxdeploy \
+          APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=SpaceFileMap-Linux.AppImage ./linuxdeploy \
             --appdir dist/AppDir --executable "$EXE" \
             --desktop-file dist/AppDir/usr/share/applications/spacefilemap.desktop \
             --icon-file dist/AppDir/spacefilemap.png --output appimage
-          mv "SpaceFileMap-${VERSION}-Linux.AppImage" dist/
-          test "$(APPIMAGE_EXTRACT_AND_RUN=1 "./dist/SpaceFileMap-${VERSION}-Linux.AppImage" --version)" = "SpaceFileMap $VERSION"
+          mv SpaceFileMap-Linux.AppImage dist/
+          test "$(APPIMAGE_EXTRACT_AND_RUN=1 ./dist/SpaceFileMap-Linux.AppImage --version)" = "SpaceFileMap $VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.name }}
-          path: dist/SpaceFileMap-${{ env.VERSION }}-${{ matrix.name }}.${{ matrix.ext }}
+          path: dist/SpaceFileMap-${{ matrix.name }}.${{ matrix.ext }}
           if-no-files-found: error
           overwrite: true
 
@@ -163,11 +165,9 @@ jobs:
           merge-multiple: true
       - name: Validate asset set and generate checksums
         working-directory: dist
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          sha256sum "SpaceFileMap-$VERSION-macOS.dmg" "SpaceFileMap-$VERSION-Windows.exe" \
-            "SpaceFileMap-$VERSION-Linux.AppImage" > SHA256SUMS.txt
+          sha256sum SpaceFileMap-macOS.dmg SpaceFileMap-Windows.exe \
+            SpaceFileMap-Linux.AppImage > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.dry_run }}
         with:
@@ -183,7 +183,8 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          REFS="$(git ls-remote "https://github.com/$GH_REPO.git" \
+          REFS="$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            ls-remote "https://github.com/$GH_REPO.git" \
             "refs/tags/$TAG" "refs/tags/$TAG^{}" "refs/tags/$VERSION")"
           if grep -q $'\t'"refs/tags/$VERSION"$ <<< "$REFS"; then
             echo "::error::A legacy tag already exists for $VERSION."
@@ -199,6 +200,6 @@ jobs:
             exit 1
           fi
           gh release create "$TAG" --target "$GITHUB_SHA" --title "SpaceFileMap $VERSION" --draft --generate-notes
-          gh release upload "$TAG" "SpaceFileMap-$VERSION-macOS.dmg" "SpaceFileMap-$VERSION-Windows.exe" \
-            "SpaceFileMap-$VERSION-Linux.AppImage" SHA256SUMS.txt
+          gh release upload "$TAG" SpaceFileMap-macOS.dmg SpaceFileMap-Windows.exe \
+            SpaceFileMap-Linux.AppImage SHA256SUMS.txt
           gh release edit "$TAG" --draft=false --latest
