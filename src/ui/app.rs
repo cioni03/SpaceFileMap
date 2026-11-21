@@ -637,64 +637,179 @@ impl SpaceFileMap {
     fn draw_welcome(&mut self, ui: &mut egui::Ui) -> bool {
         let mut pick = false;
         let mut quick_scan = None;
-        let top_space = (ui.available_height() * 0.06).clamp(0.0, 28.0);
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(top_space);
-            let width = ui.available_width().min(530.0);
-            ui.vertical_centered(|ui| {
-                Frame::default().fill(CARD).corner_radius(16.0)
-                    .stroke(Stroke::new(1.0_f32, STROKE)).inner_margin(Margin::same(22))
-                    .show(ui, |ui| {
-                        ui.set_width((width - 46.0).max(0.0));
-                        if self.busy {
-                            ui.add(egui::Spinner::new().size(28.0));
-                            ui.heading("Analisi in corso…");
-                            ui.add(Label::new(RichText::new(&self.path_input).color(DIM)).truncate())
+        let height = ui.available_height();
+        let compact = height < 365.0;
+        let padding = if compact { 14 } else { 26 };
+        let card_height = if self.busy {
+            146.0
+        } else if compact {
+            246.0
+        } else {
+            344.0
+        };
+        let top_space = ((height - card_height) / 2.0).clamp(0.0, 132.0);
+
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(top_space);
+                let width = ui.available_width().min(590.0);
+                ui.vertical_centered(|ui| {
+                    Frame::new()
+                        .fill(CARD)
+                        .corner_radius(18.0)
+                        .stroke(Stroke::new(1.0_f32, STROKE))
+                        .inner_margin(Margin::same(padding))
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 8],
+                            blur: 20,
+                            spread: 0,
+                            color: Color32::from_black_alpha(52),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width((width - 2.0 * f32::from(padding) - 2.0).max(0.0));
+                            if self.busy {
+                                ui.add(egui::Spinner::new().size(26.0));
+                                ui.add_space(7.0);
+                                ui.label(RichText::new("Analisi in corso…").font(sb(22.0)));
+                                ui.add_space(4.0);
+                                ui.add(
+                                    Label::new(RichText::new(&self.path_input).color(DIM))
+                                        .truncate(),
+                                )
                                 .on_hover_text(&self.path_input);
-                            ui.add_space(10.0);
-                            indeterminate_bar(ui, ui.available_width().min(280.0));
-                            return;
-                        }
-                        logo(ui, 40.0);
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Scopri cosa occupa spazio").font(sb(22.0)));
-                        ui.label(RichText::new("Analizza una cartella e trova subito i file più pesanti.").color(DIM));
-                        ui.add_space(12.0);
-                        pick = accent_button(ui, "Scegli una cartella…", Vec2::new(186.0, 36.0));
-                        ui.label(RichText::new("Oppure trascina qui una cartella").size(12.0).color(DIM));
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.label(RichText::new("CARTELLE RAPIDE").font(sb(11.0)).color(DIM));
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, path) in &self.quick {
-                                if ui.add(Button::new(*label).min_size(Vec2::new(0.0, 30.0)))
-                                    .on_hover_text(path.display().to_string()).clicked() {
-                                    quick_scan = Some(path.clone());
-                                }
+                                ui.add_space(12.0);
+                                indeterminate_bar(ui, ui.available_width().min(280.0));
+                                return;
                             }
+
+                            Self::draw_welcome_intro(ui, compact);
+                            ui.add_space(if compact { 10.0 } else { 18.0 });
+                            pick =
+                                accent_button(ui, "Scegli una cartella…", Vec2::new(196.0, 36.0));
+                            ui.add_space(5.0);
+                            ui.label(
+                                RichText::new("Oppure trascina qui una cartella")
+                                    .size(12.0)
+                                    .color(DIM),
+                            );
+                            ui.add_space(if compact { 11.0 } else { 20.0 });
+
+                            Frame::new()
+                                .fill(PANEL)
+                                .corner_radius(12.0)
+                                .inner_margin(Margin::symmetric(10, 9))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("CARTELLE RAPIDE").font(sb(11.0)).color(DIM),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        let count = self.quick.len().max(1) as f32;
+                                        let gap = 6.0;
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        let cell = ((ui.available_width() - (count - 1.0) * gap)
+                                            / count)
+                                            .min(156.0)
+                                            .floor();
+                                        let inset = (ui.available_width()
+                                            - (count * cell + (count - 1.0) * gap))
+                                            / 2.0;
+                                        ui.add_space(inset);
+                                        for (label, path) in &self.quick {
+                                            if ui
+                                                .add_sized(
+                                                    [cell, 30.0],
+                                                    Button::new(*label).truncate(),
+                                                )
+                                                .on_hover_text(path.display().to_string())
+                                                .clicked()
+                                            {
+                                                quick_scan = Some(path.clone());
+                                            }
+                                        }
+                                    });
+                                });
+                            ui.add_space(if compact { 4.0 } else { 9.0 });
+                            self.draw_context_menu_toggle(ui);
                         });
-                        ui.add_space(8.0);
-                        let installed = context_menu_installed();
-                        if ui.button(RichText::new(if installed { "Rimuovi dal menu contestuale" } else { "Integra nel menu contestuale" }).size(12.0).color(ACCENT_2))
-                            .on_hover_text("Gestisci la voce «Apri cartella con SpaceFileMap» nel file manager.")
-                            .clicked()
-                        {
-                            match if installed { uninstall_context_menu() } else { install_context_menu() } {
-                                Ok(()) => {
-                                    self.status = if installed { "Integrazione rimossa" } else { "Integrazione attivata" }.into();
-                                    self.status_at = Some(Instant::now());
-                                }
-                                Err(e) => self.error = Some(e),
-                            }
-                        }
-                    });
+                });
             });
-        });
         if let Some(path) = quick_scan {
             self.start_scan(path);
         }
         pick
+    }
+
+    fn draw_welcome_intro(ui: &mut egui::Ui, compact: bool) {
+        let title = "Scopri cosa occupa spazio";
+        let description = "Analizza una cartella e trova subito i file più pesanti.";
+        let typography = |ui: &mut egui::Ui| {
+            ui.label(RichText::new(title).font(sb(if compact { 22.0 } else { 27.0 })));
+            ui.add_space(3.0);
+            ui.label(RichText::new(description).size(13.0).color(DIM));
+        };
+        if compact {
+            let width = ui
+                .painter()
+                .layout_no_wrap(description.into(), egui::FontId::proportional(13.0), DIM)
+                .size()
+                .x
+                .ceil();
+            ui.allocate_ui_with_layout(
+                Vec2::new(width + 54.0, 48.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    logo(ui, 42.0);
+                    ui.vertical(typography);
+                },
+            );
+        } else {
+            logo(ui, 64.0);
+            ui.add_space(9.0);
+            typography(ui);
+        }
+    }
+
+    fn draw_context_menu_toggle(&mut self, ui: &mut egui::Ui) {
+        let installed = context_menu_installed();
+        let label = if installed {
+            "Rimuovi dal menu contestuale"
+        } else {
+            "Integra nel menu contestuale"
+        };
+        if ui
+            .add(
+                Button::new(
+                    RichText::new(label)
+                        .size(12.0)
+                        .color(ACCENT_2.gamma_multiply(0.75)),
+                )
+                .frame(false),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Gestisci la voce «Apri cartella con SpaceFileMap» nel file manager.")
+            .clicked()
+        {
+            match if installed {
+                uninstall_context_menu()
+            } else {
+                install_context_menu()
+            } {
+                Ok(()) => {
+                    self.status = if installed {
+                        "Integrazione rimossa"
+                    } else {
+                        "Integrazione attivata"
+                    }
+                    .into();
+                    self.status_at = Some(Instant::now());
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
     }
 }
 
@@ -997,13 +1112,19 @@ mod tests {
         width: f32,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        draw_sized(app, ctx, Vec2::new(width, 420.0), events)
+    }
+
+    fn draw_sized(
+        app: &mut SpaceFileMap,
+        ctx: &egui::Context,
+        size: Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         use eframe::App as _;
         ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    Vec2::new(width, 420.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
                 ..Default::default()
             },
@@ -1244,6 +1365,46 @@ mod tests {
         let cancel = visible_label(&output, "Annulla");
         click(&mut app, &ctx, width, cancel);
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn welcome_keeps_actions_visible_and_centered_at_both_sizes() {
+        let labels = ["Home", "Scrivania", "Documenti", "Download", "Applicazioni"];
+        let integration = if context_menu_installed() {
+            "Rimuovi dal menu contestuale"
+        } else {
+            "Integra nel menu contestuale"
+        };
+        for size in [Vec2::new(560.0, 420.0), Vec2::new(1180.0, 760.0)] {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install_fonts(&ctx);
+            crate::ui::theme::install_theme(&ctx);
+            let mut app = SpaceFileMap {
+                quick: labels
+                    .into_iter()
+                    .map(|label| (label, PathBuf::from(label)))
+                    .collect(),
+                ..Default::default()
+            };
+            let output = draw_sized(&mut app, &ctx, size, vec![]);
+            let center = size.x / 2.0;
+            for label in [
+                "Scegli una cartella…",
+                "Oppure trascina qui una cartella",
+                "CARTELLE RAPIDE",
+                integration,
+            ] {
+                let position = visible_label(&output, label);
+                assert!((position.x - center).abs() < 3.0, "{label}: {position:?}");
+            }
+            let shortcuts = labels.map(|label| visible_label(&output, label));
+            let step = shortcuts[1].x - shortcuts[0].x;
+            for pair in shortcuts.windows(2) {
+                assert!((pair[1].x - pair[0].x - step).abs() < 2.0);
+                assert!((pair[1].y - pair[0].y).abs() < 1.0);
+            }
+            assert!(((shortcuts[0].x + shortcuts[4].x) / 2.0 - center).abs() < 3.0);
+        }
     }
 
     #[test]
