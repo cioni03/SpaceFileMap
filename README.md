@@ -47,7 +47,11 @@ Prefer numbers? Switch to the **List** view: every row has a **bar proportional 
 
 - **Drag a folder** onto the window
 - Use the **shortcuts** on the welcome screen (Home, Documents, Downloads…)
-- Add **"Open folder with SpaceFileMap"** to your right-click menu: from then on, wherever you are, one click puts that folder on the map
+- In **Settings**, enable the file manager’s right-click shortcut to scan a folder with SpaceFileMap
+
+## Settings
+
+SpaceFileMap starts in your system language if supported, or in English otherwise. Choose Italian, English, French, Spanish, or German in **Settings → Language**. Changes apply immediately and are remembered on this computer. Settings also contains the context-menu integration and a link to the GitHub project.
 
 ## Download
 
@@ -84,6 +88,8 @@ The footer shows the **installed** version. At startup, a background check looks
 cargo run --release            # run the app
 cargo test                     # run the tests
 ```
+
+Translations live in one JSON file per language in [`locales/`](locales/). Use dotted keys such as `dashboard.totalSize`, preserve named placeholders such as `{size}`, and use `one`/`other` objects with `{count}` for plurals. English is the fallback for missing translations.
 
 The right-click menu integration can also be managed from the terminal:
 

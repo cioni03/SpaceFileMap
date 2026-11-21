@@ -1,4 +1,8 @@
-use crate::updater::{self, Update};
+use super::language;
+use crate::{
+    i18n::Text,
+    updater::{self, Update},
+};
 use eframe::egui;
 use std::{
     sync::mpsc::{self, Receiver},
@@ -12,7 +16,7 @@ use std::sync::mpsc::Sender;
 pub struct Updates {
     checking: Option<Receiver<Option<Update>>>,
     available: Option<Update>,
-    error: Option<String>,
+    error: Option<Text>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     automatic: Option<Automatic>,
 }
@@ -81,13 +85,15 @@ impl Updates {
             return;
         };
         let mut skip = false;
-        egui::Window::new("Aggiornamento disponibile")
+        let lang = language(ctx);
+        egui::Window::new(lang.t("update.title"))
+            .id(egui::Id::new("available_update"))
             .collapsible(false)
             .resizable(false)
             .default_width(340.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(format!("SpaceFileMap {} è disponibile.", update.tag));
+                ui.label(lang.format("update.available", &[("version", &update.tag)]));
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 let downloading = if let Some(automatic) = self.automatic.as_mut() {
                     automatic.draw(ui, &update, idle, &mut self.error)
@@ -102,10 +108,10 @@ impl Updates {
                     false
                 };
                 skip = ui
-                    .add_enabled(!downloading, egui::Button::new("Salta questa versione"))
+                    .add_enabled(!downloading, egui::Button::new(lang.t("update.skip")))
                     .clicked();
                 if let Some(error) = &self.error {
-                    ui.label(error);
+                    ui.label(error.render(lang));
                 }
             });
         if skip {
@@ -117,21 +123,22 @@ impl Updates {
                     }
                     return;
                 }
-                Err(e) => self.error = Some(format!("Impossibile salvare la preferenza: {e}")),
+                Err(e) => self.error = Some(Text::value("settings.saveError", "error", e)),
             }
         }
         self.available = Some(update);
     }
 }
 
-fn manual(ui: &mut egui::Ui, update: &Update, error: &mut Option<String>) {
-    ui.label("L’installazione automatica non è disponibile qui.");
-    if ui.button("Aggiorna (apri la release)").clicked() {
+fn manual(ui: &mut egui::Ui, update: &Update, error: &mut Option<Text>) {
+    let lang = language(ui.ctx());
+    ui.label(lang.t("update.manualOnly"));
+    if ui.button(lang.t("update.openRelease")).clicked() {
         if let Err(e) = open::that_detached(&update.release_url) {
-            *error = Some(format!("Impossibile aprire la release: {e}"));
+            *error = Some(Text::value("update.openError", "error", e));
         }
     }
-    ui.hyperlink_to("Pagina della release", &update.release_url);
+    ui.hyperlink_to(lang.t("update.releasePage"), &update.release_url);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -141,8 +148,9 @@ impl Automatic {
         ui: &mut egui::Ui,
         update: &Update,
         idle: bool,
-        error: &mut Option<String>,
+        error: &mut Option<Text>,
     ) -> bool {
+        let lang = language(ui.ctx());
         if !update.digest_available() {
             manual(ui, update, error);
             return false;
@@ -150,13 +158,13 @@ impl Automatic {
         if let Some(rx) = &self.download {
             match rx.try_recv() {
                 Ok(Ok(prepared)) => self.prepared = Some(prepared),
-                Ok(Err(e)) => *error = Some(format!("Download o verifica non riusciti: {e}")),
+                Ok(Err(e)) => *error = Some(Text::value("update.downloadError", "error", e)),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    *error = Some("Download interrotto.".into());
+                    *error = Some("update.interrupted".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ui.spinner();
-                    ui.label("Scaricamento e verifica in corso…");
+                    ui.label(lang.t("update.downloading"));
                     return true;
                 }
             }
@@ -164,28 +172,28 @@ impl Automatic {
         }
         if self.prepared.is_some() {
             if idle {
-                ui.label("Pacchetto verificato. Il riavvio chiuderà la sessione corrente.");
+                ui.label(lang.t("update.ready"));
             } else {
-                ui.label("Pacchetto verificato. Attendi la fine delle operazioni in corso.");
+                ui.label(lang.t("update.wait"));
             }
             if ui
-                .add_enabled(idle, egui::Button::new("Installa e riavvia"))
+                .add_enabled(idle, egui::Button::new(lang.t("update.install")))
                 .clicked()
             {
                 if self.restart.send(self.prepared.take().unwrap()).is_ok() {
                     self.restarting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
-                    *error = Some("Impossibile avviare l’installazione.".into());
+                    *error = Some("update.installError".into());
                 }
             }
-        } else if ui.button("Aggiorna").clicked() {
+        } else if ui.button(lang.t("update.apply")).clicked() {
             let target = self.target.clone();
             let update = update.clone();
             *error = None;
             self.download = Some(background(ui.ctx(), move || update.prepare(target)));
         }
-        ui.hyperlink_to("Pagina della release", &update.release_url);
+        ui.hyperlink_to(lang.t("update.releasePage"), &update.release_url);
         self.download.is_some() || self.restarting
     }
 }

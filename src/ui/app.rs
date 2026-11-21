@@ -1,13 +1,15 @@
 use crate::{
+    i18n::Text,
     model::{
-        node_at, path_at, pretty_count, pretty_size, remove_child, truncate, Action, Info, Message,
-        Node, SortColumn, SortOrder, View,
+        node_at, path_at, remove_child, truncate, Action, Info, Message, Node, SortColumn,
+        SortOrder, View,
     },
     platform::{
         context_menu_installed, delete_to_trash, install_context_menu, open_file,
         uninstall_context_menu, HOME_SHORTCUTS,
     },
     scanner::{scan, ScanContext},
+    settings::Settings,
     ui::{
         components::{accent_button, card, indeterminate_bar, logo},
         theme::{sb, ACCENT, ACCENT_2, BG, CARD, DIM, PANEL, RED, STROKE, TEXT},
@@ -47,10 +49,10 @@ pub struct SpaceFileMap {
     pub receiver: Option<Receiver<Message>>,
     pub cancel_token: Option<Arc<AtomicBool>>,
     pub busy: bool,
-    pub error: Option<String>,
+    pub error: Option<Text>,
     pub path_input: String,
     pub mode: View,
-    pub status: String,
+    pub status: Text,
     pub hover: Option<Info>,
     pub selected: Option<Info>,
     pub progress_count: usize,
@@ -67,11 +69,15 @@ pub struct SpaceFileMap {
     inspector_tab: InspectorTab,
     results_id: u64,
     scan_workers: Vec<thread::JoinHandle<()>>,
+    settings: Settings,
+    settings_open: bool,
+    menu_installed: Option<bool>,
+    settings_message: Option<(Text, bool)>,
     pub updates: Updates,
 }
 
-impl Default for SpaceFileMap {
-    fn default() -> Self {
+impl SpaceFileMap {
+    pub fn new(settings: Settings) -> Self {
         let home = PathBuf::from(
             std::env::var("HOME")
                 .or_else(|_| std::env::var("USERPROFILE"))
@@ -88,7 +94,7 @@ impl Default for SpaceFileMap {
             error: None,
             path_input: home.display().to_string(),
             mode: View::Map,
-            status: "Scegli una cartella per iniziare".into(),
+            status: "welcome.startHint".into(),
             hover: None,
             selected: None,
             progress_count: 0,
@@ -105,13 +111,17 @@ impl Default for SpaceFileMap {
             inspector_tab: InspectorTab::default(),
             results_id: 0,
             scan_workers: Vec::new(),
+            settings,
+            settings_open: false,
+            menu_installed: None,
+            settings_message: None,
             updates: Updates::default(),
         }
     }
 }
 
 fn quick_folders(home: &Path) -> Vec<(&'static str, PathBuf)> {
-    let mut quick = vec![("Home", home.to_path_buf())];
+    let mut quick = vec![("folders.home", home.to_path_buf())];
     for (label, name) in HOME_SHORTCUTS {
         let path = home.join(name);
         // On macOS even checking metadata can trigger a privacy prompt. Don't
@@ -121,15 +131,15 @@ fn quick_folders(home: &Path) -> Vec<(&'static str, PathBuf)> {
         }
     }
     #[cfg(target_os = "macos")]
-    quick.push(("Applicazioni", PathBuf::from("/Applications")));
+    quick.push(("folders.applications", PathBuf::from("/Applications")));
     quick
 }
 
-fn scan_error(error: &std::io::Error) -> String {
+fn scan_error(error: &std::io::Error) -> Text {
     if cfg!(target_os = "macos") && error.kind() == std::io::ErrorKind::PermissionDenied {
-        return "Accesso negato. Riprova selezionando la cartella con «Sfoglia…». Se il problema continua, verifica i permessi di SpaceFileMap in Impostazioni di Sistema → Privacy e Sicurezza → File e cartelle.".into();
+        return "scan.permissionDeniedMac".into();
     }
-    format!("Impossibile leggere la cartella: {error}")
+    Text::value("scan.readError", "error", error)
 }
 
 impl SpaceFileMap {
@@ -139,7 +149,7 @@ impl SpaceFileMap {
         }
         self.busy = false;
         self.receiver = None;
-        self.status = "Analisi annullata".into();
+        self.status = "scan.cancelled".into();
         self.status_at = Some(Instant::now());
         self.restore_path_input();
     }
@@ -235,7 +245,7 @@ impl SpaceFileMap {
                         root_path: target_path,
                     }
                 }
-                Ok(_) => Message::Failed("Inserisci una cartella, non un file.".into()),
+                Ok(_) => Message::Failed("scan.folderRequired".into()),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Message::Cancelled,
                 Err(e) => Message::Failed(scan_error(&e)),
             };
@@ -253,9 +263,10 @@ impl SpaceFileMap {
     }
 
     fn draw_header(&mut self, ctx: &egui::Context) -> (bool, bool) {
+        let lang = self.settings.language;
         let mut pick = false;
         let mut scan = false;
-        let compact = ctx.screen_rect().width() < 678.0;
+        let compact = ctx.screen_rect().width() < 820.0;
         egui::TopBottomPanel::top(if compact { "header_compact" } else { "header" })
             .default_height(if compact { 86.0 } else { 54.0 })
             .frame(
@@ -268,8 +279,14 @@ impl SpaceFileMap {
                     logo(ui, 26.0);
                     ui.label(RichText::new("SpaceFileMap").font(sb(15.0)));
                 };
+                let settings = |ui: &mut egui::Ui| ui.button(lang.t("settings.title")).clicked();
                 if compact {
-                    ui.horizontal(brand);
+                    ui.horizontal(|ui| {
+                        brand(ui);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.settings_open |= settings(ui);
+                        });
+                    });
                     ui.add_space(4.0);
                 }
                 ui.horizontal(|ui| {
@@ -277,12 +294,45 @@ impl SpaceFileMap {
                         brand(ui);
                         ui.add_space(12.0);
                     }
-                    let field_width =
-                        ui.available_width() - 186.0 - ui.spacing().item_spacing.x * 2.0 - 16.0;
+                    if !compact {
+                        self.settings_open |= settings(ui);
+                        ui.add_space(8.0);
+                    }
+                    let browse = lang.t("header.browse");
+                    let refresh =
+                        self.root.is_some() && self.path_input == self.root_path.to_string_lossy();
+                    let action = lang.t(if self.busy {
+                        "common.cancel"
+                    } else if refresh {
+                        "header.refresh"
+                    } else {
+                        "header.scan"
+                    });
+                    let button_width = |label: &str, min: f32| {
+                        (ui.fonts(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    label.into(),
+                                    egui::TextStyle::Button.resolve(ui.style()),
+                                    TEXT,
+                                )
+                                .size()
+                                .x
+                        }) + 2.0 * ui.spacing().button_padding.x)
+                            .ceil()
+                            .max(min)
+                    };
+                    let browse_width = button_width(browse, 86.0);
+                    let action_width = button_width(action, 100.0);
+                    let field_width = ui.available_width()
+                        - browse_width
+                        - action_width
+                        - ui.spacing().item_spacing.x * 2.0
+                        - 16.0;
                     let edit = ui.add_enabled(
                         !self.busy,
                         TextEdit::singleline(&mut self.path_input)
-                            .hint_text("Percorso da analizzare")
+                            .hint_text(lang.t("header.path"))
                             .desired_width(field_width.max(40.0))
                             .margin(Margin::symmetric(8, 7)),
                     );
@@ -290,29 +340,24 @@ impl SpaceFileMap {
                     pick = ui
                         .add_enabled(
                             !self.busy,
-                            Button::new("Sfoglia…").min_size(Vec2::new(86.0, 32.0)),
+                            Button::new(browse).min_size(Vec2::new(browse_width, 32.0)),
                         )
                         .clicked();
 
                     if self.busy {
                         if ui
-                            .add(Button::new("Annulla").min_size(Vec2::new(100.0, 32.0)))
+                            .add(Button::new(action).min_size(Vec2::new(action_width, 32.0)))
                             .clicked()
                         {
                             self.cancel_scan();
                         }
                     } else {
-                        let refresh = self.root.is_some()
-                            && self.path_input == self.root_path.to_string_lossy();
                         scan |= ui
                             .add_enabled(
                                 !self.path_input.trim().is_empty(),
-                                Button::new(
-                                    RichText::new(if refresh { "Aggiorna" } else { "Analizza" })
-                                        .color(BG),
-                                )
-                                .fill(ACCENT)
-                                .min_size(Vec2::new(100.0, 32.0)),
+                                Button::new(RichText::new(action).color(BG))
+                                    .fill(ACCENT)
+                                    .min_size(Vec2::new(action_width, 32.0)),
                             )
                             .clicked();
                     }
@@ -322,6 +367,7 @@ impl SpaceFileMap {
     }
 
     fn draw_navigation(&mut self, ctx: &egui::Context, wide: bool) {
+        let lang = self.settings.language;
         let Some(root) = self.root.as_ref() else {
             return;
         };
@@ -339,22 +385,27 @@ impl SpaceFileMap {
                     if ui
                         .add_enabled(
                             !self.current.is_empty(),
-                            Button::new("‹  Su").min_size(Vec2::new(54.0, 28.0)),
+                            Button::new(lang.t("dashboard.up")).min_size(Vec2::new(54.0, 28.0)),
                         )
-                        .on_hover_text("Torna alla cartella superiore (Backspace)")
+                        .on_hover_text(lang.t("dashboard.upHint"))
                         .clicked()
                     {
                         jump = Some(self.current.len() - 1);
                     }
-                    let stats = format!(
-                        "{}  ·  {} file  ·  {} cartelle",
-                        pretty_size(node.size),
-                        pretty_count(node.file_count()),
-                        pretty_count(node.dir_count().saturating_sub(1)),
+                    let size = lang.size(node.size);
+                    let files = lang.plural("dashboard.files", node.file_count());
+                    let folders =
+                        lang.plural("dashboard.folders", node.dir_count().saturating_sub(1));
+                    let stats = format!("{size}  ·  {files}  ·  {folders}");
+                    let mut stats_help = format!(
+                        "{}  ·  {files}  ·  {folders}",
+                        lang.format("dashboard.totalSize", &[("size", &size)])
                     );
-                    let mut stats_help = stats.clone();
                     if let Some(secs) = self.scan_secs {
-                        stats_help.push_str(&format!("\nTempo di analisi: {secs:.1} s"));
+                        stats_help.push('\n');
+                        stats_help.push_str(
+                            &lang.format("dashboard.scanTime", &[("seconds", &lang.decimal(secs))]),
+                        );
                     }
                     let stat_width = ui
                         .painter()
@@ -380,11 +431,16 @@ impl SpaceFileMap {
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     let compact_inspector = !wide && self.show_inspector;
-                    for (view, label) in [(View::Map, "Mappa"), (View::List, "Elenco")] {
+                    for (view, label) in
+                        [(View::Map, "dashboard.map"), (View::List, "dashboard.list")]
+                    {
                         if ui
                             .add(
-                                Button::selectable(!compact_inspector && self.mode == view, label)
-                                    .min_size(Vec2::new(66.0, 30.0)),
+                                Button::selectable(
+                                    !compact_inspector && self.mode == view,
+                                    lang.t(label),
+                                )
+                                .min_size(Vec2::new(66.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -396,10 +452,10 @@ impl SpaceFileMap {
                     }
                     if ui
                         .add(
-                            Button::selectable(self.show_inspector, "Riepilogo")
+                            Button::selectable(self.show_inspector, lang.t("dashboard.summary"))
                                 .min_size(Vec2::new(88.0, 30.0)),
                         )
-                        .on_hover_text("Dettagli, tipi di file ed elementi più pesanti")
+                        .on_hover_text(lang.t("dashboard.summaryHint"))
                         .clicked()
                     {
                         self.show_inspector = !self.show_inspector;
@@ -411,19 +467,17 @@ impl SpaceFileMap {
                                 .clamp(40.0, 300.0);
                         ui.add(
                             TextEdit::singleline(&mut self.search_query)
-                                .hint_text("Filtra per nome…")
+                                .hint_text(lang.t("dashboard.filter"))
                                 .desired_width(width)
                                 .margin(Margin::symmetric(8, 6)),
                         )
-                        .on_hover_text(
-                            "Filtra gli elementi della cartella aperta nella mappa e nell’elenco",
-                        );
+                        .on_hover_text(lang.t("dashboard.filterHint"));
                         if ui
                             .add_enabled(
                                 !self.search_query.is_empty(),
                                 Button::new("×").min_size(Vec2::new(32.0, 30.0)),
                             )
-                            .on_hover_text("Azzera il filtro")
+                            .on_hover_text(lang.t("dashboard.clearFilter"))
                             .clicked()
                         {
                             self.search_query.clear();
@@ -553,6 +607,7 @@ impl SpaceFileMap {
     }
 
     fn draw_footer(&self, ctx: &egui::Context) {
+        let lang = self.settings.language;
         let fresh = self
             .status_at
             .and_then(|at| Duration::from_secs(5).checked_sub(at.elapsed()));
@@ -561,17 +616,17 @@ impl SpaceFileMap {
         }
         let (text, help) = if self.busy {
             (
-                format!(
-                    "Analisi in corso · {} elementi",
-                    pretty_count(self.progress_count as u64)
-                ),
-                self.progress_path.as_str(),
+                lang.plural("scan.progress", self.progress_count as u64),
+                self.progress_path.clone(),
             )
         } else if fresh.is_some() || self.root.is_none() {
-            (self.status.clone(), self.status.as_str())
+            let text = self.status.render(lang);
+            (text.clone(), text)
         } else {
-            let hint = "Clic: entra nelle cartelle o seleziona un file · Doppio clic: apre i file";
-            (hint.into(), "Usa il tasto destro per aprire, copiare, mostrare o spostare un elemento nel Cestino.")
+            (
+                lang.t("dashboard.clickHint").into(),
+                lang.t("dashboard.contextHint").into(),
+            )
         };
         egui::TopBottomPanel::bottom("footer")
             .default_height(30.0)
@@ -591,15 +646,13 @@ impl SpaceFileMap {
                         .map(|root| root.stats().skipped)
                         .filter(|&count| count > 0)
                     {
-                        let mut help = format!(
-                            "Elementi non analizzati: {}. Le dimensioni si riferiscono solo agli elementi letti.",
-                            pretty_count(skipped),
-                        );
+                        let mut help = lang.plural("scan.skipped", skipped);
                         if cfg!(target_os = "macos") {
-                            help.push_str("\nPer analizzare Scrivania, Documenti o Download, seleziona la cartella direttamente.");
+                            help.push('\n');
+                            help.push_str(lang.t("scan.skippedMac"));
                         }
                         ui.label(
-                            RichText::new("Analisi parziale")
+                            RichText::new(lang.t("scan.partial"))
                                 .size(11.5)
                                 .color(Color32::from_rgb(244, 190, 110)),
                         )
@@ -627,16 +680,17 @@ impl SpaceFileMap {
     }
 
     fn draw_inspector(&mut self, ui: &mut egui::Ui, wide: bool, out: &mut FrameOutput) {
+        let lang = self.settings.language;
         let root = self.root.as_ref().unwrap();
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
-                (InspectorTab::Details, "Dettagli"),
-                (InspectorTab::Composition, "Tipi di file"),
-                (InspectorTab::TopItems, "Più pesanti"),
+                (InspectorTab::Details, "inspector.details"),
+                (InspectorTab::Composition, "inspector.types"),
+                (InspectorTab::TopItems, "inspector.top"),
             ] {
                 if ui
                     .add(
-                        Button::selectable(self.inspector_tab == tab, label)
+                        Button::selectable(self.inspector_tab == tab, lang.t(label))
                             .min_size(Vec2::new(0.0, 28.0)),
                     )
                     .clicked()
@@ -650,15 +704,15 @@ impl SpaceFileMap {
             .id_salt(("inspector", self.inspector_tab as u8))
             .auto_shrink([false, false])
             .show(ui, |ui| match self.inspector_tab {
-                InspectorTab::Details => card(ui, "ELEMENTO", |ui| {
+                InspectorTab::Details => card(ui, lang.t("inspector.itemHeading"), |ui| {
                     let preview = if wide { self.hover.as_ref() } else { None };
                     let info = self.selected.as_ref().or(preview);
                     draw_details(ui, info, self.selected.is_some(), out);
                 }),
-                InspectorTab::Composition => card(ui, "SPAZIO PER TIPO", |ui| {
+                InspectorTab::Composition => card(ui, lang.t("inspector.typesHeading"), |ui| {
                     draw_composition(ui, node_at(root, &self.current));
                 }),
-                InspectorTab::TopItems => card(ui, "PIÙ PESANTI IN QUESTA CARTELLA", |ui| {
+                InspectorTab::TopItems => card(ui, lang.t("inspector.topHeading"), |ui| {
                     draw_top_items(
                         ui,
                         &self.root_path,
@@ -672,6 +726,7 @@ impl SpaceFileMap {
     }
 
     fn draw_welcome(&mut self, ui: &mut egui::Ui) -> bool {
+        let lang = self.settings.language;
         let mut pick = false;
         let mut quick_scan = None;
         let height = ui.available_height();
@@ -680,9 +735,9 @@ impl SpaceFileMap {
         let card_height = if self.busy {
             146.0
         } else if compact {
-            246.0
+            222.0
         } else {
-            344.0
+            314.0
         };
         let top_space = ((height - card_height) / 2.0).clamp(0.0, 132.0);
 
@@ -709,7 +764,7 @@ impl SpaceFileMap {
                             if self.busy {
                                 ui.add(egui::Spinner::new().size(26.0));
                                 ui.add_space(7.0);
-                                ui.label(RichText::new("Analisi in corso…").font(sb(22.0)));
+                                ui.label(RichText::new(lang.t("scan.scanning")).font(sb(22.0)));
                                 ui.add_space(4.0);
                                 ui.add(
                                     Label::new(RichText::new(&self.path_input).color(DIM))
@@ -721,16 +776,12 @@ impl SpaceFileMap {
                                 return;
                             }
 
-                            Self::draw_welcome_intro(ui, compact);
+                            self.draw_welcome_intro(ui, compact);
                             ui.add_space(if compact { 10.0 } else { 18.0 });
                             pick =
-                                accent_button(ui, "Scegli una cartella…", Vec2::new(196.0, 36.0));
+                                accent_button(ui, lang.t("welcome.choose"), Vec2::new(196.0, 36.0));
                             ui.add_space(5.0);
-                            ui.label(
-                                RichText::new("Oppure trascina qui una cartella")
-                                    .size(12.0)
-                                    .color(DIM),
-                            );
+                            ui.label(RichText::new(lang.t("welcome.drop")).size(12.0).color(DIM));
                             ui.add_space(if compact { 11.0 } else { 20.0 });
 
                             Frame::new()
@@ -739,7 +790,9 @@ impl SpaceFileMap {
                                 .inner_margin(Margin::symmetric(10, 9))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new("CARTELLE RAPIDE").font(sb(11.0)).color(DIM),
+                                        RichText::new(lang.t("welcome.shortcuts"))
+                                            .font(sb(11.0))
+                                            .color(DIM),
                                     );
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
@@ -758,7 +811,7 @@ impl SpaceFileMap {
                                             if ui
                                                 .add_sized(
                                                     [cell, 30.0],
-                                                    Button::new(*label).truncate(),
+                                                    Button::new(lang.t(label)).truncate(),
                                                 )
                                                 .on_hover_text(path.display().to_string())
                                                 .clicked()
@@ -768,8 +821,6 @@ impl SpaceFileMap {
                                         }
                                     });
                                 });
-                            ui.add_space(if compact { 4.0 } else { 9.0 });
-                            self.draw_context_menu_toggle(ui);
                         });
                 });
             });
@@ -779,9 +830,10 @@ impl SpaceFileMap {
         pick
     }
 
-    fn draw_welcome_intro(ui: &mut egui::Ui, compact: bool) {
-        let title = "Scopri cosa occupa spazio";
-        let description = "Analizza una cartella e trova subito i file più pesanti.";
+    fn draw_welcome_intro(&self, ui: &mut egui::Ui, compact: bool) {
+        let lang = self.settings.language;
+        let title = lang.t("welcome.title");
+        let description = lang.t("welcome.description");
         let typography = |ui: &mut egui::Ui| {
             ui.label(RichText::new(title).font(sb(if compact { 22.0 } else { 27.0 })));
             ui.add_space(3.0);
@@ -795,7 +847,7 @@ impl SpaceFileMap {
                 .x
                 .ceil();
             ui.allocate_ui_with_layout(
-                Vec2::new(width + 54.0, 48.0),
+                Vec2::new((width + 54.0).min(ui.available_width()), 48.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
@@ -810,42 +862,88 @@ impl SpaceFileMap {
         }
     }
 
-    fn draw_context_menu_toggle(&mut self, ui: &mut egui::Ui) {
-        let installed = context_menu_installed();
-        let label = if installed {
-            "Rimuovi dal menu contestuale"
-        } else {
-            "Integra nel menu contestuale"
-        };
-        if ui
-            .add(
-                Button::new(
-                    RichText::new(label)
-                        .size(12.0)
-                        .color(ACCENT_2.gamma_multiply(0.75)),
-                )
-                .frame(false),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Gestisci la voce «Apri cartella con SpaceFileMap» nel file manager.")
-            .clicked()
-        {
-            match if installed {
-                uninstall_context_menu()
-            } else {
-                install_context_menu()
-            } {
-                Ok(()) => {
-                    self.status = if installed {
-                        "Integrazione rimossa"
+    fn draw_settings(&mut self, ctx: &egui::Context) {
+        use crate::i18n::Language;
+
+        let lang = self.settings.language;
+        let installed = *self
+            .menu_installed
+            .get_or_insert_with(context_menu_installed);
+        let modal = egui::Modal::new(egui::Id::new("settings")).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 64.0).min(380.0));
+            ui.heading(lang.t("settings.title"));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.t("settings.language"));
+                egui::ComboBox::from_id_salt("language")
+                    .selected_text(lang.native_name())
+                    .show_ui(ui, |ui| {
+                        for language in Language::ALL {
+                            if ui
+                                .selectable_label(lang == language, language.native_name())
+                                .clicked()
+                                && lang != language
+                            {
+                                self.settings.language = language;
+                                self.settings_message = self.settings.save().err().map(|error| {
+                                    (Text::value("settings.saveError", "error", error), true)
+                                });
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                                    language.t("app.title").into(),
+                                ));
+                                ctx.request_repaint();
+                            }
+                        }
+                    });
+            });
+            ui.separator();
+            ui.label(RichText::new(lang.t("settings.contextMenu")).strong());
+            ui.label(lang.t("settings.contextDescription"));
+            if ui
+                .button(lang.t(if installed {
+                    "settings.removeMenu"
+                } else {
+                    "settings.addMenu"
+                }))
+                .clicked()
+            {
+                self.settings_message = Some(
+                    match if installed {
+                        uninstall_context_menu()
                     } else {
-                        "Integrazione attivata"
-                    }
-                    .into();
-                    self.status_at = Some(Instant::now());
-                }
-                Err(e) => self.error = Some(e),
+                        install_context_menu()
+                    } {
+                        Ok(()) => {
+                            self.menu_installed = Some(!installed);
+                            (
+                                if installed {
+                                    "settings.menuRemoved"
+                                } else {
+                                    "settings.menuAdded"
+                                }
+                                .into(),
+                                false,
+                            )
+                        }
+                        Err(error) => (error, true),
+                    },
+                );
             }
+            ui.separator();
+            ui.hyperlink_to(
+                lang.t("settings.github"),
+                "https://github.com/cioni03/SpaceFileMap",
+            );
+            if let Some((message, error)) = &self.settings_message {
+                ui.colored_label(if *error { RED } else { ACCENT_2 }, message.render(lang));
+            }
+            ui.add_space(8.0);
+            ui.button(lang.t("common.close")).clicked()
+        });
+        if modal.inner || modal.should_close() {
+            self.settings_open = false;
+            self.menu_installed = None;
+            self.settings_message = None;
         }
     }
 }
@@ -855,6 +953,8 @@ impl eframe::App for SpaceFileMap {
         if self.updates.restarting() {
             return;
         }
+        let lang = self.settings.language;
+        super::set_language(ctx, lang);
         if let Some(rx) = &self.receiver {
             loop {
                 match rx.try_recv() {
@@ -872,8 +972,7 @@ impl eframe::App for SpaceFileMap {
                                 count,
                                 root_path,
                             } => {
-                                self.status =
-                                    format!("{} elementi analizzati", pretty_count(count as u64));
+                                self.status = Text::count("scan.complete", count as u64);
                                 self.status_at = Some(Instant::now());
                                 self.path_input = root_path.display().to_string();
                                 self.root = Some(root);
@@ -889,12 +988,12 @@ impl eframe::App for SpaceFileMap {
                             Message::Failed(e) => {
                                 self.restore_path_input();
                                 self.error = Some(e);
-                                self.status = "Errore".into();
+                                self.status = "common.error".into();
                                 self.status_at = Some(Instant::now());
                             }
                             Message::Cancelled => {
                                 self.restore_path_input();
-                                self.status = "Analisi annullata".into();
+                                self.status = "scan.cancelled".into();
                                 self.status_at = Some(Instant::now());
                             }
                             Message::Progress(..) => unreachable!(),
@@ -944,7 +1043,7 @@ impl eframe::App for SpaceFileMap {
         egui::CentralPanel::default()
             .frame(Frame::default().fill(BG).inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
-                if let Some(message) = self.error.clone() {
+                if let Some(message) = self.error.as_ref().map(|text| text.render(lang)) {
                     egui::Frame::default()
                         .fill(Color32::from_rgb(44, 20, 24))
                         .corner_radius(10.0)
@@ -955,8 +1054,12 @@ impl eframe::App for SpaceFileMap {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Errore").font(sb(12.5)).color(RED));
-                                if ui.button("Chiudi").clicked() {
+                                ui.label(
+                                    RichText::new(lang.t("common.error"))
+                                        .font(sb(12.5))
+                                        .color(RED),
+                                );
+                                if ui.button(lang.t("common.close")).clicked() {
                                     self.error = None;
                                 }
                             });
@@ -1009,25 +1112,25 @@ impl eframe::App for SpaceFileMap {
             self.pending_delete = Some(info);
         }
 
-        let modal_open = self.pending_delete.is_some();
+        let modal_open = self.pending_delete.is_some() || self.settings_open;
         if let Some(req) = self.pending_delete.as_ref() {
             let modal = egui::Modal::new(egui::Id::new("confirm_trash")).show(ctx, |ui| {
                 ui.set_width((ctx.screen_rect().width() - 64.0).clamp(220.0, 420.0));
-                ui.heading("Spostare nel Cestino?");
+                ui.heading(lang.t("trash.confirm"));
                 ui.add(Label::new(RichText::new(&req.name).font(sb(14.5))).truncate())
                     .on_hover_text(&req.name);
-                ui.label(RichText::new(pretty_size(req.size)).color(DIM));
+                ui.label(RichText::new(lang.size(req.size)).color(DIM));
                 ui.add(Label::new(RichText::new(&req.path).color(DIM)).truncate())
                     .on_hover_text(&req.path);
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     let cancel = ui
-                        .add(Button::new("Annulla").min_size(Vec2::new(0.0, 30.0)))
+                        .add(Button::new(lang.t("common.cancel")).min_size(Vec2::new(0.0, 30.0)))
                         .clicked();
                     let confirm = ui
                         .add(
                             Button::new(
-                                RichText::new("Sposta nel Cestino")
+                                RichText::new(lang.t("trash.move"))
                                     .color(Color32::from_rgb(36, 13, 15)),
                             )
                             .fill(RED)
@@ -1048,13 +1151,10 @@ impl eframe::App for SpaceFileMap {
                     }
                     self.selected = None;
                     self.hover = None;
-                    self.status = format!("«{}» spostato nel Cestino", truncate(&req.name, 30));
+                    self.status = Text::value("trash.moved", "name", truncate(&req.name, 30));
                 } else {
-                    self.error = Some(format!(
-                        "Impossibile eliminare «{}»",
-                        truncate(&req.name, 30)
-                    ));
-                    self.status = "Eliminazione non riuscita".into();
+                    self.error = Some(Text::value("trash.error", "name", truncate(&req.name, 30)));
+                    self.status = "trash.failed".into();
                 }
                 self.status_at = Some(Instant::now());
             } else if cancel || modal.should_close() {
@@ -1064,7 +1164,7 @@ impl eframe::App for SpaceFileMap {
 
         if pick_folder && !self.busy {
             if let Some(path) = rfd::FileDialog::new()
-                .set_title("Scegli la cartella da analizzare")
+                .set_title(lang.t("welcome.dialogTitle"))
                 .pick_folder()
             {
                 self.start_scan(path);
@@ -1082,14 +1182,14 @@ impl eframe::App for SpaceFileMap {
                 }
                 Action::OpenFile(path) => {
                     if let Err(e) = open_file(&path) {
-                        self.error = Some(format!("Apertura fallita: {e}"));
+                        self.error = Some(Text::value("actions.openError", "error", e));
                     }
                 }
             }
         }
         if let Some(text) = out.copy {
             ctx.copy_text(text);
-            self.status = "Percorso copiato negli appunti".into();
+            self.status = "actions.pathCopied".into();
             self.status_at = Some(Instant::now());
         }
         if let Some(message) = out.status {
@@ -1107,7 +1207,9 @@ impl eframe::App for SpaceFileMap {
         if !self.scan_workers.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
-        if self.pending_delete.is_none() {
+        if self.settings_open {
+            self.draw_settings(ctx);
+        } else if self.pending_delete.is_none() {
             self.updates
                 .draw(ctx, !self.busy && self.scan_workers.is_empty());
         }
@@ -1117,15 +1219,24 @@ impl eframe::App for SpaceFileMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Language;
     use crate::model::{Cat, Stats};
+
+    impl Default for SpaceFileMap {
+        fn default() -> Self {
+            Self::new(Settings::load_from(None, || Language::It))
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn denied_scan_explains_how_to_select_the_folder_or_check_permissions() {
-        let message = scan_error(&std::io::ErrorKind::PermissionDenied.into());
+        let message = scan_error(&std::io::ErrorKind::PermissionDenied.into()).render(Language::It);
         assert!(message.contains("Sfoglia…"));
         assert!(message.contains("File e cartelle"));
-        assert!(!scan_error(&std::io::ErrorKind::NotFound.into()).contains("File e cartelle"));
+        assert!(!scan_error(&std::io::ErrorKind::NotFound.into())
+            .render(Language::It)
+            .contains("File e cartelle"));
     }
 
     fn results() -> SpaceFileMap {
@@ -1414,6 +1525,70 @@ mod tests {
     }
 
     #[test]
+    fn settings_controls_and_localized_results_fit_at_minimum_width() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        crate::ui::theme::install_theme(&ctx);
+        let width = 560.0;
+        let mut app = results();
+        let temp = tempfile::tempdir().unwrap();
+        let settings_file = temp.path().join("settings.json");
+        app.settings = Settings::load_from(Some(settings_file.clone()), || Language::It);
+        app.show_inspector = false;
+
+        for language in Language::ALL {
+            app.settings.language = language;
+            let output = draw(&mut app, &ctx, width, vec![]);
+            let settings_button = visible_label(&output, language.t("settings.title"));
+            for key in [
+                "header.browse",
+                "header.scan",
+                "dashboard.map",
+                "dashboard.list",
+                "dashboard.filter",
+            ] {
+                visible_label(&output, language.t(key));
+            }
+            // Avoid probing the actual OS integration, particularly the Windows registry.
+            app.menu_installed = Some(false);
+            click(&mut app, &ctx, width, settings_button);
+            assert!(app.settings_open);
+            let output = draw(&mut app, &ctx, width, vec![]);
+            let picker = visible_label(&output, language.native_name());
+            for key in [
+                "settings.language",
+                "settings.addMenu",
+                "settings.github",
+                "common.close",
+            ] {
+                visible_label(&output, language.t(key));
+            }
+            let language = if language == Language::It {
+                click(&mut app, &ctx, width, picker);
+                let output = draw(&mut app, &ctx, width, vec![]);
+                for option in Language::ALL {
+                    visible_label(&output, option.native_name());
+                }
+                let german = visible_label(&output, Language::De.native_name());
+                click(&mut app, &ctx, width, german);
+                assert_eq!(app.settings.language, Language::De);
+                assert_eq!(
+                    Settings::load_from(Some(settings_file.clone()), || Language::En).language,
+                    Language::De
+                );
+                Language::De
+            } else {
+                language
+            };
+            let output = draw(&mut app, &ctx, width, vec![]);
+            let close = visible_label(&output, language.t("common.close"));
+            click(&mut app, &ctx, width, close);
+            assert!(!app.settings_open);
+            assert_eq!(app.current, vec![0]);
+        }
+    }
+
+    #[test]
     fn quick_folder_click_scans_directly() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
@@ -1424,8 +1599,8 @@ mod tests {
         std::fs::write(desktop.join("esempio.txt"), b"esempio").unwrap();
         let mut app = SpaceFileMap {
             quick: vec![
-                ("Home", temp.path().to_path_buf()),
-                ("Scrivania", desktop.clone()),
+                ("folders.home", temp.path().to_path_buf()),
+                ("folders.desktop", desktop.clone()),
             ],
             ..Default::default()
         };
@@ -1471,23 +1646,24 @@ mod tests {
         assert_eq!(
             quick,
             vec![
-                ("Home", home.clone()),
-                ("Scrivania", home.join("Desktop")),
-                ("Documenti", home.join("Documents")),
-                ("Download", home.join("Downloads")),
-                ("Applicazioni", PathBuf::from("/Applications")),
+                ("folders.home", home.clone()),
+                ("folders.desktop", home.join("Desktop")),
+                ("folders.documents", home.join("Documents")),
+                ("folders.downloads", home.join("Downloads")),
+                ("folders.applications", PathBuf::from("/Applications")),
             ]
         );
     }
 
     #[test]
     fn welcome_keeps_actions_visible_and_centered_at_both_sizes() {
-        let labels = ["Home", "Scrivania", "Documenti", "Download", "Applicazioni"];
-        let integration = if context_menu_installed() {
-            "Rimuovi dal menu contestuale"
-        } else {
-            "Integra nel menu contestuale"
-        };
+        let labels = [
+            "folders.home",
+            "folders.desktop",
+            "folders.documents",
+            "folders.downloads",
+            "folders.applications",
+        ];
         for size in [Vec2::new(560.0, 420.0), Vec2::new(1180.0, 760.0)] {
             let ctx = egui::Context::default();
             crate::ui::theme::install_fonts(&ctx);
@@ -1505,12 +1681,11 @@ mod tests {
                 "Scegli una cartella…",
                 "Oppure trascina qui una cartella",
                 "CARTELLE RAPIDE",
-                integration,
             ] {
                 let position = visible_label(&output, label);
                 assert!((position.x - center).abs() < 3.0, "{label}: {position:?}");
             }
-            let shortcuts = labels.map(|label| visible_label(&output, label));
+            let shortcuts = labels.map(|label| visible_label(&output, Language::It.t(label)));
             let step = shortcuts[1].x - shortcuts[0].x;
             for pair in shortcuts.windows(2) {
                 assert!((pair[1].x - pair[0].x - step).abs() < 2.0);

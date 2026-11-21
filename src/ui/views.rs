@@ -1,9 +1,8 @@
+use super::language;
 use crate::{
-    model::{
-        fmt_pct, node_at, path_at, pretty_count, pretty_size, Action, Cat, Info, Node, SortColumn,
-        SortOrder, CATS,
-    },
-    platform::{copy_file_to_clipboard, reveal_in_file_manager, PASTE_HINT, REVEAL_LABEL},
+    i18n::{Language, Text},
+    model::{node_at, path_at, Action, Cat, Info, Node, SortColumn, SortOrder, CATS},
+    platform::{copy_file_to_clipboard, reveal_in_file_manager, PASTE_KEY, REVEAL_KEY},
     treemap::squarify,
     ui::{
         components::{cell_text, paint_folder_icon, tile_text},
@@ -22,13 +21,14 @@ pub struct FrameOutput {
     pub selected: Option<Info>,
     pub action: Option<Action>,
     pub copy: Option<String>,
-    pub status: Option<String>,
+    pub status: Option<Text>,
     pub delete: Option<Info>,
     pub show_list: bool,
 }
 
 pub struct MapCtx<'a> {
     pub ui: &'a mut egui::Ui,
+    pub lang: Language,
     pub root_path: &'a Path,
     pub root: &'a Node,
     pub hover: &'a mut Option<Info>,
@@ -36,7 +36,7 @@ pub struct MapCtx<'a> {
     pub active_selection: Option<&'a [usize]>,
     pub action: &'a mut Option<Action>,
     pub copy: &'a mut Option<String>,
-    pub status: &'a mut Option<String>,
+    pub status: &'a mut Option<Text>,
     pub delete: &'a mut Option<Info>,
 }
 
@@ -56,14 +56,14 @@ pub fn info_for(root_path: &Path, root: &Node, pct: f32, idx: &[usize]) -> Info 
 
 #[allow(clippy::too_many_arguments)]
 pub fn item_context_menu(
-    _ui: &mut egui::Ui,
+    lang: Language,
     resp: &egui::Response,
     root_path: &Path,
     root: &Node,
     idx: &[usize],
     action: &mut Option<Action>,
     copy: &mut Option<String>,
-    status: &mut Option<String>,
+    status: &mut Option<Text>,
     delete: &mut Option<Info>,
 ) {
     let child = node_at(root, idx);
@@ -72,7 +72,14 @@ pub fn item_context_menu(
 
     resp.context_menu(|ui| {
         ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-        if ui.button(if is_dir { "Entra" } else { "Apri" }).clicked() {
+        if ui
+            .button(lang.t(if is_dir {
+                "actions.enter"
+            } else {
+                "actions.open"
+            }))
+            .clicked()
+        {
             *action = Some(if is_dir {
                 Action::Navigate(idx.to_vec())
             } else {
@@ -81,36 +88,36 @@ pub fn item_context_menu(
             ui.close();
         }
         if ui
-            .button(if is_dir {
-                "Copia cartella"
+            .button(lang.t(if is_dir {
+                "actions.copyFolder"
             } else {
-                "Copia file"
-            })
+                "actions.copyFile"
+            }))
             .clicked()
         {
             if copy_file_to_clipboard(&child_path) {
-                *status = Some(PASTE_HINT.to_string());
+                *status = Some(PASTE_KEY.into());
             } else {
                 *copy = Some(child_path.display().to_string());
             }
             ui.close();
         }
-        if ui.button(REVEAL_LABEL).clicked() {
+        if ui.button(lang.t(REVEAL_KEY)).clicked() {
             reveal_in_file_manager(&child_path);
             ui.close();
         }
-        if ui.button("Copia percorso").clicked() {
+        if ui.button(lang.t("actions.copyPath")).clicked() {
             *copy = Some(child_path.display().to_string());
             ui.close();
         }
         ui.separator();
         if ui
             .button(
-                RichText::new(if is_dir {
-                    "Elimina cartella…"
+                RichText::new(lang.t(if is_dir {
+                    "trash.deleteFolder"
                 } else {
-                    "Elimina file…"
-                })
+                    "trash.deleteFile"
+                }))
                 .color(RED),
             )
             .clicked()
@@ -132,6 +139,7 @@ pub fn draw_map(
     selected: Option<&[usize]>,
     out: &mut FrameOutput,
 ) {
+    let lang = language(ui.ctx());
     let node = node_at(root, base);
     let (rect, _) = ui.allocate_exact_size(ui.available_size().max(Vec2::ZERO), Sense::hover());
     if rect.width() < 12.0 || rect.height() < 12.0 {
@@ -159,11 +167,11 @@ pub fn draw_map(
         ui.place(
             rect.shrink(6.0),
             Label::new(
-                RichText::new(if query.is_empty() {
-                    "Nessun elemento con dimensione maggiore di zero. Controlla l’elenco."
+                RichText::new(lang.t(if query.is_empty() {
+                    "map.empty"
                 } else {
-                    "Nessun risultato visibile nella mappa. Controlla l’elenco o azzera il filtro."
-                })
+                    "map.noResults"
+                }))
                 .size(13.0)
                 .color(DIM),
             )
@@ -188,6 +196,7 @@ pub fn draw_map(
 
     let mut ctx = MapCtx {
         ui,
+        lang,
         root_path,
         root,
         hover: &mut out.hover,
@@ -220,6 +229,7 @@ fn draw_cluster_tile(
     count: usize,
     cluster_size: u64,
 ) -> bool {
+    let lang = ctx.lang;
     if tile.width() < 4.0 || tile.height() < 4.0 {
         return false;
     }
@@ -245,12 +255,11 @@ fn draw_cluster_tile(
             Stroke::new(1.4_f32, Color32::WHITE),
             StrokeKind::Inside,
         );
-        resp.clone().on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!(
-            "+{} altri elementi minori\n{} totali · {}% della cartella\nClic per vederli nell’elenco",
-            count,
-            pretty_size(cluster_size),
-            fmt_pct(pct as f64)
-        ));
+        let items = lang.plural("map.clusterItems", count as u64);
+        let share = folder_share(lang, cluster_size, pct);
+        resp.clone()
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(lang.format("map.clusterHint", &[("items", &items), ("share", &share)]));
     }
 
     if tile.width() > 50.0 && tile.height() > 22.0 {
@@ -259,7 +268,7 @@ fn draw_cluster_tile(
             tile,
             tile.min + Vec2::new(6.0, 4.0),
             Align2::LEFT_TOP,
-            &format!("+{} altri", count),
+            &lang.plural("map.clusterLabel", count as u64),
             FontId::proportional(11.0),
             Color32::WHITE,
         );
@@ -270,12 +279,26 @@ fn draw_cluster_tile(
             tile,
             tile.min + Vec2::new(6.0, 19.0),
             Align2::LEFT_TOP,
-            &format!("{} · {}%", pretty_size(cluster_size), fmt_pct(pct as f64)),
+            &format!(
+                "{} · {}%",
+                lang.size(cluster_size),
+                lang.decimal(pct as f64)
+            ),
             FontId::proportional(10.0),
             Color32::from_white_alpha(200),
         );
     }
     resp.clicked()
+}
+
+fn folder_share(lang: Language, size: u64, pct: f32) -> String {
+    lang.format(
+        "map.folderShare",
+        &[
+            ("size", &lang.size(size)),
+            ("percent", &lang.decimal(pct as f64)),
+        ],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,6 +310,7 @@ pub fn draw_tile(
     path: Vec<usize>,
     depth: u32,
 ) {
+    let lang = ctx.lang;
     if depth > 6 || tile.width() < 2.0 || tile.height() < 2.0 {
         return;
     }
@@ -340,10 +364,9 @@ pub fn draw_tile(
             *ctx.hover = Some(info_for(ctx.root_path, ctx.root, pct, &path));
             resp.clone().on_hover_cursor(CursorIcon::PointingHand);
             resp.clone().on_hover_text(format!(
-                "{}\n{} · {}% della cartella\n{}",
+                "{}\n{}\n{}",
                 child.name,
-                pretty_size(child.size),
-                fmt_pct(pct as f64),
+                folder_share(lang, child.size, pct),
                 full_path.display()
             ));
         }
@@ -354,7 +377,7 @@ pub fn draw_tile(
             *ctx.action = Some(Action::Navigate(path.clone()));
         }
         item_context_menu(
-            ctx.ui,
+            lang,
             &resp,
             ctx.root_path,
             ctx.root,
@@ -401,10 +424,9 @@ pub fn draw_tile(
             *ctx.hover = Some(info_for(ctx.root_path, ctx.root, pct, &path));
             resp.clone().on_hover_cursor(CursorIcon::PointingHand);
             resp.clone().on_hover_text(format!(
-                "{}\n{} · {}% della cartella\n{}",
+                "{}\n{}\n{}",
                 child.name,
-                pretty_size(child.size),
-                fmt_pct(pct as f64),
+                folder_share(lang, child.size, pct),
                 full_path.display()
             ));
         }
@@ -417,7 +439,7 @@ pub fn draw_tile(
             *ctx.action = Some(Action::OpenFile(full_path));
         }
         item_context_menu(
-            ctx.ui,
+            lang,
             &resp,
             ctx.root_path,
             ctx.root,
@@ -445,7 +467,7 @@ pub fn draw_tile(
                 tile,
                 tile.min + Vec2::new(6.0, 20.0),
                 Align2::LEFT_TOP,
-                &format!("{} · {}%", pretty_size(child.size), fmt_pct(pct as f64)),
+                &format!("{} · {}%", lang.size(child.size), lang.decimal(pct as f64)),
                 FontId::proportional(10.0),
                 Color32::from_white_alpha(215),
             );
@@ -462,11 +484,11 @@ fn should_open_file(resp: &egui::Response, already_selected: bool) -> bool {
 }
 
 const LIST_COLUMNS: [(SortColumn, &str, f32); 5] = [
-    (SortColumn::Name, "Nome", 0.0),
-    (SortColumn::Extension, "Tipo", 65.0),
-    (SortColumn::FileCount, "File", 76.0),
-    (SortColumn::Size, "Dimensione", 108.0),
-    (SortColumn::Percentage, "%", 70.0),
+    (SortColumn::Name, "list.name", 0.0),
+    (SortColumn::Extension, "list.type", 65.0),
+    (SortColumn::FileCount, "list.files", 76.0),
+    (SortColumn::Size, "list.size", 108.0),
+    (SortColumn::Percentage, "list.percent", 70.0),
 ];
 
 fn list_columns(
@@ -521,6 +543,7 @@ pub fn draw_list(
     selected: Option<&[usize]>,
     out: &mut FrameOutput,
 ) {
+    let lang = language(ui.ctx());
     let node = node_at(root, base);
     // Riserva lo spazio della scrollbar anche nell’intestazione, per allinearla alle righe.
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -533,17 +556,26 @@ pub fn draw_list(
             .unwrap()
             .1;
         ui.menu_button(
-            format!(
-                "Ordina: {sort_label} {}",
-                if *sort_order == SortOrder::Ascending {
-                    "↑"
-                } else {
-                    "↓"
-                }
+            lang.format(
+                "list.sortBy",
+                &[
+                    ("column", lang.t(sort_label)),
+                    (
+                        "arrow",
+                        if *sort_order == SortOrder::Ascending {
+                            "↑"
+                        } else {
+                            "↓"
+                        },
+                    ),
+                ],
             ),
             |ui| {
                 for (col, label, _) in LIST_COLUMNS {
-                    if ui.selectable_label(*sort_col == col, label).clicked() {
+                    if ui
+                        .selectable_label(*sort_col == col, lang.t(label))
+                        .clicked()
+                    {
                         sort_by_column(col, sort_col, sort_order);
                         ui.close();
                     }
@@ -554,6 +586,7 @@ pub fn draw_list(
     let (header, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
     ui.painter().rect_filled(header, 6.0, PANEL);
     for (col, label, cell) in list_columns(header, compact) {
+        let label = lang.t(label);
         let active = *sort_col == col;
         let label = if active {
             format!(
@@ -605,11 +638,11 @@ pub fn draw_list(
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new(if query.is_empty() {
-                    "Questa cartella è vuota."
+                RichText::new(lang.t(if query.is_empty() {
+                    "list.empty"
                 } else {
-                    "Nessun elemento corrispondente al filtro."
-                })
+                    "list.noResults"
+                }))
                 .size(13.0)
                 .color(DIM),
             );
@@ -710,9 +743,9 @@ pub fn draw_list(
                             .and_then(|e| e.to_str())
                             .map(str::to_uppercase)
                             .unwrap_or_else(|| "—".into()),
-                        SortColumn::FileCount if child.is_dir() => pretty_count(child.file_count()),
-                        SortColumn::Size => pretty_size(child.size),
-                        SortColumn::Percentage => format!("{}%", fmt_pct(pct)),
+                        SortColumn::FileCount if child.is_dir() => lang.count(child.file_count()),
+                        SortColumn::Size => lang.size(child.size),
+                        SortColumn::Percentage => format!("{}%", lang.decimal(pct)),
                         _ => "—".into(),
                     };
                     cell_text(
@@ -747,7 +780,7 @@ pub fn draw_list(
                     out.action = Some(Action::OpenFile(path_at(root_path, root, &v)));
                 }
                 item_context_menu(
-                    ui,
+                    lang,
                     &resp,
                     root_path,
                     root,
@@ -762,6 +795,7 @@ pub fn draw_list(
 }
 
 pub fn draw_composition(ui: &mut egui::Ui, node: &Node) {
+    let lang = language(ui.ctx());
     let stats = node.stats();
     let mut rows: Vec<(Cat, u64)> = CATS
         .iter()
@@ -770,7 +804,11 @@ pub fn draw_composition(ui: &mut egui::Ui, node: &Node) {
         .collect();
     rows.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
     if rows.is_empty() {
-        ui.label(RichText::new("Nessun contenuto.").size(12.5).color(DIM));
+        ui.label(
+            RichText::new(lang.t("inspector.empty"))
+                .size(12.5)
+                .color(DIM),
+        );
         return;
     }
     let width = ui.available_width();
@@ -798,15 +836,19 @@ pub fn draw_composition(ui: &mut egui::Ui, node: &Node) {
             let (dot, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), Sense::hover());
             ui.painter()
                 .circle_filled(dot.left_center() + Vec2::new(5.0, 0.0), 4.2, cat.color());
-            ui.label(RichText::new(cat.label()).size(12.5).color(TEXT));
+            ui.label(
+                RichText::new(lang.t(cat.label_key()))
+                    .size(12.5)
+                    .color(TEXT),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{}%", fmt_pct(pct)))
+                    RichText::new(format!("{}%", lang.decimal(pct)))
                         .size(11.5)
                         .color(DIM),
                 );
                 ui.add_space(10.0);
-                ui.label(RichText::new(pretty_size(size)).font(sb(12.0)).color(TEXT));
+                ui.label(RichText::new(lang.size(size)).font(sb(12.0)).color(TEXT));
             });
         });
     }
@@ -820,9 +862,10 @@ pub fn draw_top_items(
     selected: Option<&[usize]>,
     out: &mut FrameOutput,
 ) {
+    let lang = language(ui.ctx());
     let node = node_at(root, base);
     if node.children().is_empty() {
-        ui.label(RichText::new("Questa cartella è vuota.").color(DIM));
+        ui.label(RichText::new(lang.t("list.empty")).color(DIM));
     }
     for (i, child) in node.children().iter().take(7).enumerate() {
         let pct = if node.size > 0 {
@@ -861,7 +904,7 @@ pub fn draw_top_items(
         p.text(
             r.right_center(),
             Align2::RIGHT_CENTER,
-            pretty_size(child.size),
+            lang.size(child.size),
             FontId::proportional(11.5),
             DIM,
         );
@@ -882,7 +925,7 @@ pub fn draw_top_items(
             out.action = Some(Action::OpenFile(path_at(root_path, root, &idx)));
         }
         item_context_menu(
-            ui,
+            lang,
             &resp,
             root_path,
             root,
@@ -901,25 +944,28 @@ pub fn draw_details(
     interactive: bool,
     out: &mut FrameOutput,
 ) {
+    let lang = language(ui.ctx());
     let Some(info) = info else {
         ui.label(
-            RichText::new(
-                "Seleziona un file nella mappa o nell’elenco per vederne i dettagli. Per selezionare una cartella, usa il tasto destro.",
-            )
-            .size(12.0)
-            .color(DIM),
+            RichText::new(lang.t("inspector.selectHint"))
+                .size(12.0)
+                .color(DIM),
         );
         return;
     };
     ui.add(Label::new(RichText::new(&info.name).font(sb(15.0))).truncate())
         .on_hover_text(&info.name);
-    ui.label(RichText::new(pretty_size(info.size)).font(sb(19.0)));
+    ui.label(RichText::new(lang.size(info.size)).font(sb(19.0)));
     ui.label(
         RichText::new(format!(
             "{} · {} · {}%",
-            if info.dir { "Cartella" } else { "File" },
-            info.cat.label(),
-            fmt_pct(info.pct as f64)
+            lang.t(if info.dir {
+                "inspector.folder"
+            } else {
+                "inspector.file"
+            }),
+            lang.t(info.cat.label_key()),
+            lang.decimal(info.pct as f64)
         ))
         .size(12.0)
         .color(DIM),
@@ -929,29 +975,33 @@ pub fn draw_details(
     ui.add_space(8.0);
     if !interactive {
         ui.label(
-            RichText::new("Seleziona l’elemento per accedere alle azioni.")
+            RichText::new(lang.t("inspector.actionsHint"))
                 .size(12.0)
                 .color(DIM),
         );
         return;
     }
     let labels = [
-        if info.dir { "Entra" } else { "Apri" },
         if info.dir {
-            "Copia cartella"
+            "actions.enter"
         } else {
-            "Copia file"
+            "actions.open"
         },
-        REVEAL_LABEL,
-        "Copia percorso",
-        "Sposta nel Cestino…",
+        if info.dir {
+            "actions.copyFolder"
+        } else {
+            "actions.copyFile"
+        },
+        REVEAL_KEY,
+        "actions.copyPath",
+        "trash.moveEllipsis",
     ];
     let mut clicked = None;
     ui.horizontal_wrapped(|ui| {
         for (i, label) in labels.into_iter().enumerate() {
             if ui
                 .add(
-                    Button::new(RichText::new(label).size(12.0).color(if i == 4 {
+                    Button::new(RichText::new(lang.t(label)).size(12.0).color(if i == 4 {
                         RED
                     } else {
                         TEXT
@@ -975,7 +1025,7 @@ pub fn draw_details(
         }
         Some(1) => {
             if copy_file_to_clipboard(PathBuf::from(&info.path).as_path()) {
-                out.status = Some(PASTE_HINT.to_string());
+                out.status = Some(PASTE_KEY.into());
             } else {
                 out.copy = Some(info.path.clone());
             }

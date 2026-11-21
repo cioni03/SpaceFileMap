@@ -188,7 +188,7 @@ mod linux {
     }
 
     impl Prepared {
-        pub fn install(self) {
+        pub fn install(self, language: crate::i18n::Language) {
             let Self { target, stage } = self;
             // Serialize updates from copies of the app running from this inode.
             let changed = || io::Error::other("Un altro aggiornamento è in corso");
@@ -211,7 +211,7 @@ mod linux {
                 // If another instance installed a new inode, don't overwrite it.
                 rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
-                    .set_title("Aggiornamento non riuscito")
+                    .set_title(language.t("update.failed"))
                     .set_description(error.to_string())
                     .show();
                 if target.check_identity().is_ok() {

@@ -154,16 +154,7 @@ pub fn check() -> Option<Update> {
 }
 
 fn preferences() -> Option<PathBuf> {
-    let base = match env::consts::OS {
-        "windows" => PathBuf::from(env::var_os("LOCALAPPDATA")?),
-        "macos" => PathBuf::from(env::var_os("HOME")?).join("Library/Application Support"),
-        _ => env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?,
-    };
-    base.is_absolute()
-        .then(|| base.join("SpaceFileMap").join("skipped-update"))
+    crate::settings::config_dir().map(|dir| dir.join("skipped-update"))
 }
 
 fn load_skip(path: &Path) -> Option<String> {

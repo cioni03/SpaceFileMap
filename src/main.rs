@@ -1,14 +1,16 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod i18n;
 mod model;
 mod platform;
 mod scanner;
+mod settings;
 mod treemap;
 mod ui;
 mod updater;
 
 use eframe::egui;
-use platform::{install_context_menu, uninstall_context_menu, SERVICE_NAME};
+use platform::{install_context_menu, uninstall_context_menu};
 use std::path::PathBuf;
 use ui::{
     theme::{install_fonts, install_theme},
@@ -35,24 +37,26 @@ fn main() -> eframe::Result {
         println!("SpaceFileMap {}", updater::APP_VERSION);
         return Ok(());
     }
+    let settings = settings::Settings::load();
+    let lang = settings.language;
     if arg.as_deref() == Some("--install-menu") {
         match install_context_menu() {
-            Ok(()) => println!("Integrazione \"{SERVICE_NAME}\" installata."),
-            Err(e) => println!("Errore: {e}"),
+            Ok(()) => println!("{}", lang.t("settings.menuAdded")),
+            Err(e) => println!("{}: {}", lang.t("common.error"), e.render(lang)),
         }
         return Ok(());
     }
     if arg.as_deref() == Some("--uninstall-menu") {
         match uninstall_context_menu() {
-            Ok(()) => println!("Integrazione rimossa."),
-            Err(e) => println!("Errore: {e}"),
+            Ok(()) => println!("{}", lang.t("settings.menuRemoved")),
+            Err(e) => println!("{}: {}", lang.t("common.error"), e.render(lang)),
         }
         return Ok(());
     }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SpaceFileMap — spazio disco")
+            .with_title(settings.language.t("app.title"))
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([560.0, 420.0])
             .with_icon(window_icon()),
@@ -67,7 +71,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             install_theme(&cc.egui_ctx);
-            let mut app = SpaceFileMap::default();
+            let mut app = SpaceFileMap::new(settings);
             app.updates.start(&cc.egui_ctx);
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             app.updates.enable_install(restart);
@@ -80,7 +84,7 @@ fn main() -> eframe::Result {
     )?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Ok(update) = prepared.try_recv() {
-        update.install();
+        update.install(settings::Settings::load().language);
     }
     Ok(())
 }

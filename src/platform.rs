@@ -1,9 +1,10 @@
+use crate::i18n::Text;
 use std::{path::Path, process::Command};
 
 pub const HOME_SHORTCUTS: [(&str, &str); 3] = [
-    ("Scrivania", "Desktop"),
-    ("Documenti", "Documents"),
-    ("Download", "Downloads"),
+    ("folders.desktop", "Desktop"),
+    ("folders.documents", "Documents"),
+    ("folders.downloads", "Downloads"),
 ];
 
 /// Apre il file o la cartella con l'applicazione predefinita di sistema in background.
@@ -11,18 +12,18 @@ pub fn open_file(path: &Path) -> std::io::Result<()> {
     open::that_detached(path)
 }
 
-pub const REVEAL_LABEL: &str = {
+pub const REVEAL_KEY: &str = {
     #[cfg(target_os = "macos")]
     {
-        "Mostra nel Finder"
+        "actions.revealMac"
     }
     #[cfg(all(not(target_os = "macos"), target_os = "windows"))]
     {
-        "Mostra in Esplora file"
+        "actions.revealWindows"
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        "Mostra nel gestore file"
+        "actions.revealOther"
     }
 };
 
@@ -50,18 +51,18 @@ pub fn reveal_in_file_manager(path: &Path) {
     let _ = command.spawn();
 }
 
-pub const PASTE_HINT: &str = {
+pub const PASTE_KEY: &str = {
     #[cfg(target_os = "macos")]
     {
-        "Copiato: incolla nel Finder con Cmd+V (alt+Cmd+V per spostarlo)"
+        "actions.pasteMac"
     }
     #[cfg(all(not(target_os = "macos"), target_os = "windows"))]
     {
-        "Copiato: incolla con Ctrl+V"
+        "actions.pasteWindows"
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        "Copiato: incolla nel gestore file"
+        "actions.pasteOther"
     }
 };
 
@@ -146,6 +147,7 @@ pub fn delete_to_trash(path: &Path) -> bool {
 
 // --------------------------------------------- integrazione menu contestuale ---
 
+// Keep the existing OS registration name so previously installed entries are still found.
 pub const SERVICE_NAME: &str = "Apri cartella con SpaceFileMap";
 
 #[cfg(target_os = "macos")]
@@ -172,11 +174,11 @@ pub fn context_menu_installed() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn finder_service_script(exe: &Path) -> Result<String, String> {
+fn finder_service_script(exe: &Path) -> Result<String, Text> {
     let quote = |path: &Path| {
         path.to_str()
             .map(|path| format!("'{}'", path.replace('\'', "'\\''")))
-            .ok_or_else(|| "Percorso dell'app non valido.".to_owned())
+            .ok_or_else(|| Text::from("integration.invalidPath"))
     };
     let bundle = exe.parent().and_then(|parent| {
         let contents = parent.parent()?;
@@ -196,15 +198,15 @@ fn finder_service_script(exe: &Path) -> Result<String, String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn install_context_menu() -> Result<(), String> {
+pub fn install_context_menu() -> Result<(), Text> {
     let Some(root) = service_root() else {
-        return Err("Variabile HOME non disponibile.".into());
+        return Err("integration.noHome".into());
     };
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Impossibile determinare il percorso dell'app: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| Text::value("integration.appPathError", "error", e))?;
     let contents = root.join("Contents");
     std::fs::create_dir_all(&contents)
-        .map_err(|e| format!("Impossibile creare la cartella dei servizi: {e}"))?;
+        .map_err(|e| Text::value("integration.serviceDirError", "error", e))?;
 
     let info = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>NSServices</key>\n<array><dict>\n<key>NSMenuItem</key><dict><key>default</key><string>{SERVICE_NAME}</string></dict>\n<key>NSMessage</key><string>runWorkflowAsService</string>\n<key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>\n<key>NSSendFileTypes</key><array><string>public.folder</string></array>\n</dict></array>\n</dict>\n</plist>\n"
@@ -217,9 +219,9 @@ pub fn install_context_menu() -> Result<(), String> {
     );
 
     std::fs::write(contents.join("Info.plist"), info)
-        .map_err(|e| format!("Scrittura Info.plist non riuscita: {e}"))?;
+        .map_err(|e| Text::value("integration.plistError", "error", e))?;
     std::fs::write(contents.join("document.wflow"), wflow)
-        .map_err(|e| format!("Scrittura servizio non riuscita: {e}"))?;
+        .map_err(|e| Text::value("integration.serviceError", "error", e))?;
     let _ = Command::new("/System/Library/CoreServices/pbs")
         .arg("-update")
         .status();
@@ -227,7 +229,7 @@ pub fn install_context_menu() -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn uninstall_context_menu() -> Result<(), String> {
+pub fn uninstall_context_menu() -> Result<(), Text> {
     if let Some(root) = service_root() {
         let _ = std::fs::remove_dir_all(root);
     }
@@ -250,9 +252,9 @@ pub fn context_menu_installed() -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub fn install_context_menu() -> Result<(), String> {
+pub fn install_context_menu() -> Result<(), Text> {
     let exe = std::env::current_exe()
-        .map_err(|e| format!("Impossibile determinare il percorso dell'app: {e}"))?
+        .map_err(|e| Text::value("integration.appPathError", "error", e))?
         .display()
         .to_string();
     let ok = Command::new("reg")
@@ -282,12 +284,12 @@ pub fn install_context_menu() -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err("Scrittura nel registro non riuscita.".into())
+        Err("integration.registryError".into())
     }
 }
 
 #[cfg(target_os = "windows")]
-pub fn uninstall_context_menu() -> Result<(), String> {
+pub fn uninstall_context_menu() -> Result<(), Text> {
     let _ = Command::new("reg")
         .args([
             "delete",
@@ -313,18 +315,18 @@ pub fn context_menu_installed() -> bool {
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-pub fn install_context_menu() -> Result<(), String> {
+pub fn install_context_menu() -> Result<(), Text> {
     use std::os::unix::fs::PermissionsExt;
     let Some(script) = nautilus_script_path() else {
-        return Err("Variabile HOME non disponibile.".into());
+        return Err("integration.noHome".into());
     };
     let exe = std::env::current_exe()
-        .map_err(|e| format!("Impossibile determinare il percorso dell'app: {e}"))?
+        .map_err(|e| Text::value("integration.appPathError", "error", e))?
         .display()
         .to_string();
     if let Some(parent) = script.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Impossibile creare la cartella script: {e}"))?;
+            .map_err(|e| Text::value("integration.scriptDirError", "error", e))?;
     }
     std::fs::write(
         &script,
@@ -332,14 +334,14 @@ pub fn install_context_menu() -> Result<(), String> {
             "#!/bin/sh\nexec \"{exe}\" \"$(head -n1 <<< \"$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\")\"\n"
         ),
     )
-    .map_err(|e| format!("Scrittura script non riuscita: {e}"))?;
+    .map_err(|e| Text::value("integration.scriptError", "error", e))?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("Permessi script non impostati: {e}"))?;
+        .map_err(|e| Text::value("integration.permissionsError", "error", e))?;
     Ok(())
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-pub fn uninstall_context_menu() -> Result<(), String> {
+pub fn uninstall_context_menu() -> Result<(), Text> {
     if let Some(script) = nautilus_script_path() {
         let _ = std::fs::remove_file(script);
     }
@@ -352,7 +354,8 @@ mod tests {
 
     #[test]
     fn test_reveal_label_non_empty() {
-        assert!(!REVEAL_LABEL.is_empty());
+        let label = crate::i18n::Language::En.t(REVEAL_KEY);
+        assert!(!label.is_empty() && label != REVEAL_KEY);
     }
 
     #[cfg(target_os = "macos")]

@@ -1,3 +1,4 @@
+use crate::i18n::Text;
 use eframe::egui::Color32;
 use std::path::{Path, PathBuf};
 
@@ -38,16 +39,16 @@ impl Cat {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label_key(self) -> &'static str {
         match self {
-            Cat::Folder => "Cartelle",
-            Cat::Image => "Immagini",
-            Cat::Video => "Video",
-            Cat::Audio => "Audio",
-            Cat::Archive => "Archivi",
-            Cat::Doc => "Documenti",
-            Cat::Code => "Codice",
-            Cat::Other => "Altro",
+            Cat::Folder => "category.folders",
+            Cat::Image => "category.images",
+            Cat::Video => "category.videos",
+            Cat::Audio => "category.audio",
+            Cat::Archive => "category.archives",
+            Cat::Doc => "category.documents",
+            Cat::Code => "category.code",
+            Cat::Other => "category.other",
         }
     }
 }
@@ -182,7 +183,7 @@ pub enum Message {
         count: usize,
         root_path: PathBuf,
     },
-    Failed(String),
+    Failed(Text),
     Cancelled,
 }
 
@@ -227,38 +228,6 @@ pub fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
-}
-
-pub fn pretty_size(bytes: u64) -> String {
-    let mut size = bytes as f64;
-    let units = ["B", "KB", "MB", "GB", "TB", "PB"];
-    let mut idx = 0;
-    while size >= 1024.0 && idx < units.len() - 1 {
-        size /= 1024.0;
-        idx += 1;
-    }
-    if idx == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{:.1} {}", size, units[idx]).replace('.', ",")
-    }
-}
-
-pub fn pretty_count(n: u64) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
-            out.push('.');
-        }
-        out.push(*b as char);
-    }
-    out
-}
-
-pub fn fmt_pct(pct: f64) -> String {
-    format!("{pct:.1}").replace('.', ",")
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -353,17 +322,19 @@ mod tests {
 
     #[test]
     fn pretty_sizes() {
-        assert_eq!(pretty_size(0), "0 B");
-        assert_eq!(pretty_size(1024), "1,0 KB");
-        assert_eq!(pretty_size(1024 * 1024), "1,0 MB");
+        let lang = crate::i18n::Language::It;
+        assert_eq!(lang.size(0), "0 B");
+        assert_eq!(lang.size(1024), "1,0 KB");
+        assert_eq!(lang.size(1024 * 1024), "1,0 MB");
     }
 
     #[test]
     fn pretty_counts() {
-        assert_eq!(pretty_count(0), "0");
-        assert_eq!(pretty_count(999), "999");
-        assert_eq!(pretty_count(1000), "1.000");
-        assert_eq!(pretty_count(1234567), "1.234.567");
+        let lang = crate::i18n::Language::It;
+        assert_eq!(lang.count(0), "0");
+        assert_eq!(lang.count(999), "999");
+        assert_eq!(lang.count(1000), "1.000");
+        assert_eq!(lang.count(1234567), "1.234.567");
     }
 
     #[test]
