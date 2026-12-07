@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod export;
 mod i18n;
 mod model;
 mod platform;
@@ -58,7 +59,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(settings.language.t("app.title"))
             .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([560.0, 420.0])
+            .with_min_inner_size([560.0, 480.0])
             .with_icon(window_icon()),
         ..Default::default()
     };

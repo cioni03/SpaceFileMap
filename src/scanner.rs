@@ -5,8 +5,8 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
 };
 
@@ -17,6 +17,30 @@ pub struct ScanContext {
     pub cancel_token: CancelToken,
     pub count: Arc<AtomicUsize>,
     pub current_path: Arc<std::sync::RwLock<String>>,
+    pub bytes: Arc<AtomicU64>,
+    pub skipped: Arc<Mutex<Vec<String>>>,
+}
+
+const MAX_SKIPPED_PATHS: usize = 500;
+
+impl ScanContext {
+    pub fn new(cancel_token: CancelToken) -> Self {
+        Self {
+            cancel_token,
+            count: Arc::new(AtomicUsize::new(0)),
+            current_path: Arc::new(std::sync::RwLock::new(String::new())),
+            bytes: Arc::new(AtomicU64::new(0)),
+            skipped: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn skip(&self, path: &Path) {
+        if let Ok(mut list) = self.skipped.lock() {
+            if list.len() < MAX_SKIPPED_PATHS {
+                list.push(path.display().to_string());
+            }
+        }
+    }
 }
 
 pub fn scan(path: &Path, ctx: &ScanContext) -> io::Result<Node> {
@@ -52,6 +76,7 @@ fn scan_tree(path: &Path, ctx: &ScanContext, protected_home: Option<&Path>) -> i
 
     if !metadata.is_dir() {
         ctx.count.fetch_add(1, Ordering::Relaxed);
+        ctx.bytes.fetch_add(metadata.len(), Ordering::Relaxed);
         return Ok(Node::new_file(
             file_name(path),
             metadata.len(),
@@ -77,6 +102,7 @@ fn scan_tree(path: &Path, ctx: &ScanContext, protected_home: Option<&Path>) -> i
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         let Some(entry) = optional_entry(entry)? else {
+            ctx.skip(path);
             stats.skipped += 1;
             continue;
         };
@@ -85,12 +111,14 @@ fn scan_tree(path: &Path, ctx: &ScanContext, protected_home: Option<&Path>) -> i
         if protected_home == Some(path) {
             let name = entry.file_name();
             if HOME_SHORTCUTS.iter().any(|(_, folder)| name == *folder) {
+                ctx.skip(&entry.path());
                 stats.skipped += 1;
                 continue;
             }
         }
         let entry_path = entry.path();
         let Some(meta) = optional_entry(fs::symlink_metadata(&entry_path))? else {
+            ctx.skip(&entry_path);
             stats.skipped += 1;
             continue;
         };
@@ -113,6 +141,7 @@ fn scan_tree(path: &Path, ctx: &ScanContext, protected_home: Option<&Path>) -> i
         stats.files = stats.files.saturating_add(1);
         stats.by_cat[f_cat as usize] = stats.by_cat[f_cat as usize].saturating_add(f_size);
         children.push(Node::new_file(file_name(&f_path), f_size, f_cat));
+        ctx.bytes.fetch_add(f_size, Ordering::Relaxed);
         ctx.count.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -121,7 +150,13 @@ fn scan_tree(path: &Path, ctx: &ScanContext, protected_home: Option<&Path>) -> i
     }
 
     // Scansiona le sottocartelle: se ce ne sono più di una, le elabora in parallelo con Rayon
-    let scan_child = |dir_path: PathBuf| optional_entry(scan_tree(&dir_path, ctx, protected_home));
+    let scan_child = |dir_path: PathBuf| {
+        let result = optional_entry(scan_tree(&dir_path, ctx, protected_home));
+        if matches!(result, Ok(None)) {
+            ctx.skip(&dir_path);
+        }
+        result
+    };
     let sub_results: io::Result<Vec<_>> = if dir_entries.len() > 1 {
         dir_entries.into_par_iter().map(scan_child).collect()
     } else {
@@ -159,11 +194,7 @@ mod tests {
     use std::io::Write;
 
     fn test_context() -> ScanContext {
-        ScanContext {
-            cancel_token: Arc::new(AtomicBool::new(false)),
-            count: Arc::new(AtomicUsize::new(0)),
-            current_path: Arc::new(std::sync::RwLock::new(String::new())),
-        }
+        ScanContext::new(Arc::new(AtomicBool::new(false)))
     }
 
     #[test]
@@ -240,11 +271,7 @@ mod tests {
         let file3 = sub_dir.join("test3.mp4");
         File::create(&file3).unwrap().write_all(b"1234567").unwrap();
 
-        let ctx = ScanContext {
-            cancel_token: Arc::new(AtomicBool::new(false)),
-            count: Arc::new(AtomicUsize::new(0)),
-            current_path: Arc::new(std::sync::RwLock::new(String::new())),
-        };
+        let ctx = ScanContext::new(Arc::new(AtomicBool::new(false)));
 
         let node = scan(&temp_dir, &ctx).unwrap();
         assert_eq!(node.size, 10 + 5 + 7);
@@ -261,16 +288,33 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
-        let ctx = ScanContext {
-            cancel_token: Arc::new(AtomicBool::new(true)), // Già annullato
-            count: Arc::new(AtomicUsize::new(0)),
-            current_path: Arc::new(std::sync::RwLock::new(String::new())),
-        };
+        let ctx = ScanContext::new(Arc::new(AtomicBool::new(true))); // Già annullato
 
         let res = scan(&temp_dir, &ctx);
         assert!(res.is_err());
         assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folders_are_listed_with_their_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let denied = root.path().join("denied");
+        fs::create_dir(&denied).unwrap();
+        fs::write(root.path().join("ok.txt"), b"1234").unwrap();
+        let original = fs::metadata(&denied).unwrap().permissions();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        let ctx = test_context();
+        let node = scan(root.path(), &ctx).unwrap();
+        fs::set_permissions(&denied, original).unwrap();
+        // Con privilegi elevati la cartella resta leggibile: il test non è significativo.
+        if node.stats().skipped > 0 {
+            let list = ctx.skipped.lock().unwrap();
+            assert!(list.iter().any(|p| p.ends_with("denied")));
+        }
+        assert_eq!(ctx.bytes.load(Ordering::Relaxed), 4);
     }
 }

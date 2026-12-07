@@ -13,6 +13,9 @@ pub const ACCENT: Color32 = Color32::from_rgb(82, 129, 255);
 pub const ACCENT_2: Color32 = Color32::from_rgb(43, 217, 200);
 pub const RED: Color32 = Color32::from_rgb(255, 107, 99);
 
+/// Altezza comune di pulsanti e campi di testo.
+pub const CONTROL_H: f32 = 32.0;
+
 pub fn semi() -> FontFamily {
     FontFamily::Name("semi".into())
 }
@@ -104,5 +107,7 @@ pub fn install_theme(ctx: &Context) {
         s.text_styles
             .insert(TextStyle::Monospace, FontId::monospace(12.5));
         s.visuals.button_frame = true;
+        s.spacing.interact_size.y = CONTROL_H;
+        s.spacing.button_padding = egui::vec2(14.0, 6.0);
     });
 }

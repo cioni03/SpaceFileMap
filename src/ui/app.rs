@@ -1,38 +1,53 @@
 use crate::{
     i18n::Text,
     model::{
-        node_at, path_at, remove_child, truncate, Action, Info, Message, Node, SortColumn,
-        SortOrder, View,
+        is_visible, node_at, path_at, path_exists, remove_child, truncate, Action, Info, Message,
+        Node, SortColumn, SortOrder, View,
     },
     platform::{
-        context_menu_installed, delete_to_trash, install_context_menu, open_file,
-        uninstall_context_menu, HOME_SHORTCUTS,
+        context_menu_installed, delete_to_trash, disk_space, install_context_menu,
+        is_protected_path, open_file, uninstall_context_menu, HOME_SHORTCUTS,
     },
     scanner::{scan, ScanContext},
     settings::Settings,
     ui::{
         components::{accent_button, card, indeterminate_bar, logo},
-        theme::{sb, ACCENT, ACCENT_2, BG, CARD, DIM, PANEL, RED, STROKE, TEXT},
+        theme::{sb, ACCENT, ACCENT_2, BG, CARD, CONTROL_H, DIM, PANEL, RED, STROKE, TEXT},
         updates::Updates,
-        views::{draw_composition, draw_details, draw_list, draw_map, draw_top_items, FrameOutput},
+        views::{
+            draw_composition, draw_details, draw_list, draw_map, draw_top_items, info_for,
+            FrameOutput, ViewOpts,
+        },
     },
     updater::APP_VERSION,
 };
 use eframe::egui::{
-    self, Button, Color32, Frame, Key, Label, Margin, RichText, ScrollArea, Stroke, TextEdit, Vec2,
+    self, Button, Color32, Frame, Key, Label, Margin, Modifiers, RichText, ScrollArea, Stroke,
+    TextEdit, Vec2,
 };
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc, RwLock,
+        Arc,
     },
     thread,
     time::{Duration, Instant},
 };
 
 const SIDEBAR_MIN_WIDTH: f32 = 1030.0;
+const MAX_HISTORY: usize = 100;
+const NAV_FADE_SECS: f32 = 0.18;
+
+/// Cornice dei popup: più margine interno e più spazio tra gli elementi.
+fn modal_frame(ctx: &egui::Context) -> Frame {
+    Frame::popup(&ctx.style()).inner_margin(Margin::same(24))
+}
+
+fn search_id() -> egui::Id {
+    egui::Id::new("search_field")
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum InspectorTab {
@@ -57,10 +72,20 @@ pub struct SpaceFileMap {
     pub selected: Option<Info>,
     pub progress_count: usize,
     pub progress_path: String,
+    pub progress_bytes: u64,
+    pub skipped_paths: Vec<String>,
+    skipped_open: bool,
+    back: Vec<Vec<usize>>,
+    forward: Vec<Vec<usize>>,
+    show_hidden: bool,
+    multi: Vec<Vec<usize>>,
+    nav_at: Option<Instant>,
+    disk: Option<(u64, u64)>,
+    export_request: bool,
     pub scan_start: Instant,
     pub scan_secs: Option<f64>,
     pub status_at: Option<Instant>,
-    pub pending_delete: Option<Info>,
+    pub pending_delete: Vec<Info>,
     pub quick: Vec<(&'static str, PathBuf)>,
     pub sort_col: SortColumn,
     pub sort_order: SortOrder,
@@ -99,10 +124,20 @@ impl SpaceFileMap {
             selected: None,
             progress_count: 0,
             progress_path: String::new(),
+            progress_bytes: 0,
+            skipped_paths: Vec::new(),
+            skipped_open: false,
+            back: Vec::new(),
+            forward: Vec::new(),
+            show_hidden: true,
+            multi: Vec::new(),
+            nav_at: None,
+            disk: disk_space(&home),
+            export_request: false,
             scan_start: Instant::now(),
             scan_secs: None,
             status_at: None,
-            pending_delete: None,
+            pending_delete: Vec::new(),
             quick,
             sort_col: SortColumn::Size,
             sort_order: SortOrder::Descending,
@@ -179,6 +214,7 @@ impl SpaceFileMap {
         self.error = None;
         self.scan_start = Instant::now();
         self.progress_count = 0;
+        self.progress_bytes = 0;
         self.path_input = path.display().to_string();
         self.progress_path = self.path_input.clone();
 
@@ -202,18 +238,18 @@ impl SpaceFileMap {
                     return;
                 }
             };
-            let count = Arc::new(AtomicUsize::new(0));
-            let current_path = Arc::new(RwLock::new(target_path.display().to_string()));
-
-            let ctx = ScanContext {
-                cancel_token: cancel_token.clone(),
-                count: count.clone(),
-                current_path: current_path.clone(),
-            };
+            let ctx = ScanContext::new(cancel_token.clone());
+            if let Ok(mut current) = ctx.current_path.write() {
+                *current = target_path.display().to_string();
+            }
+            let count = ctx.count.clone();
+            let bytes = ctx.bytes.clone();
+            let current_path = ctx.current_path.clone();
 
             // Thread reporter leggero per aggiornare periodicamente la UI
             let tx_progress = tx.clone();
             let count_reporter = count.clone();
+            let bytes_reporter = bytes.clone();
             let current_path_reporter = current_path.clone();
             let cancel_reporter = cancel_token.clone();
             let reporter_handle = thread::spawn(move || {
@@ -224,7 +260,8 @@ impl SpaceFileMap {
                         .read()
                         .map(|g| g.clone())
                         .unwrap_or_default();
-                    if tx_progress.send(Message::Progress(cnt, p)).is_err() {
+                    let sz = bytes_reporter.load(Ordering::Relaxed);
+                    if tx_progress.send(Message::Progress(cnt, sz, p)).is_err() {
                         break;
                     }
                 }
@@ -243,6 +280,11 @@ impl SpaceFileMap {
                         root: node,
                         count: total,
                         root_path: target_path,
+                        skipped_paths: ctx
+                            .skipped
+                            .lock()
+                            .map(|list| list.clone())
+                            .unwrap_or_default(),
                     }
                 }
                 Ok(_) => Message::Failed("scan.folderRequired".into()),
@@ -253,13 +295,196 @@ impl SpaceFileMap {
         }));
     }
 
+    fn set_current(&mut self, path: Vec<usize>) {
+        self.current = path;
+        self.selected = None;
+        self.hover = None;
+        self.search_query.clear();
+        self.multi.clear();
+        self.nav_at = Some(Instant::now());
+    }
+
     fn navigate(&mut self, path: Vec<usize>) {
         if self.current != path {
-            self.current = path;
-            self.selected = None;
-            self.hover = None;
-            self.search_query.clear();
+            self.back.push(self.current.clone());
+            if self.back.len() > MAX_HISTORY {
+                self.back.remove(0);
+            }
+            self.forward.clear();
+            self.set_current(path);
         }
+    }
+
+    /// Cartelle ancora esistenti: dopo un'eliminazione gli indici salvati possono non essere validi.
+    fn valid_folder(&self, path: &[usize]) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| path_exists(root, path) && node_at(root, path).is_dir())
+    }
+
+    fn go_back(&mut self) {
+        while let Some(path) = self.back.pop() {
+            if self.valid_folder(&path) {
+                self.forward.push(self.current.clone());
+                self.set_current(path);
+                return;
+            }
+        }
+    }
+
+    fn go_forward(&mut self) {
+        while let Some(path) = self.forward.pop() {
+            if self.valid_folder(&path) {
+                self.back.push(self.current.clone());
+                self.set_current(path);
+                return;
+            }
+        }
+    }
+
+    fn query(&self) -> String {
+        self.search_query.trim().to_lowercase()
+    }
+
+    /// Indici dei figli visibili della cartella corrente, nell'ordine della mappa.
+    fn visible_children(&self) -> Vec<usize> {
+        let Some(root) = self.root.as_ref() else {
+            return Vec::new();
+        };
+        let query = self.query();
+        node_at(root, &self.current)
+            .children()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.size > 0 && is_visible(&c.name, &query, self.show_hidden))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn info_at(&self, idx: &[usize]) -> Option<Info> {
+        let root = self.root.as_ref()?;
+        if !path_exists(root, idx) {
+            return None;
+        }
+        let parent = node_at(root, &idx[..idx.len().saturating_sub(1)]);
+        let pct = if parent.size > 0 {
+            node_at(root, idx).size as f32 * 100.0 / parent.size as f32
+        } else {
+            0.0
+        };
+        Some(info_for(&self.root_path, root, pct, idx))
+    }
+
+    /// Sposta la selezione al fratello precedente/successivo (frecce).
+    fn move_selection(&mut self, step: isize) {
+        let siblings = self.visible_children();
+        if siblings.is_empty() {
+            return;
+        }
+        let current = self.selected.as_ref().and_then(|info| {
+            (info.idx.len() == self.current.len() + 1 && info.idx.starts_with(&self.current))
+                .then(|| siblings.iter().position(|&i| Some(&i) == info.idx.last()))
+                .flatten()
+        });
+        let next = match current {
+            Some(pos) => (pos as isize + step).clamp(0, siblings.len() as isize - 1) as usize,
+            None => 0,
+        };
+        let mut idx = self.current.clone();
+        idx.push(siblings[next]);
+        if let Some(info) = self.info_at(&idx) {
+            self.selected = Some(info);
+            self.inspector_tab = InspectorTab::Details;
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.multi = self
+            .visible_children()
+            .into_iter()
+            .map(|i| {
+                let mut idx = self.current.clone();
+                idx.push(i);
+                idx
+            })
+            .collect();
+    }
+
+    /// Elementi da eliminare: la selezione multipla oppure l'elemento selezionato.
+    fn trash_targets(&self) -> Vec<Info> {
+        let mut targets: Vec<Info> = if self.multi.is_empty() {
+            self.selected.iter().cloned().collect()
+        } else {
+            self.multi
+                .iter()
+                .filter_map(|idx| self.info_at(idx))
+                .collect()
+        };
+        // Se una cartella è selezionata, i suoi contenuti seguono già lo stesso destino.
+        let all: Vec<Vec<usize>> = targets.iter().map(|t| t.idx.clone()).collect();
+        targets.retain(|t| {
+            !all.iter()
+                .any(|other| other.len() < t.idx.len() && t.idx.starts_with(other))
+        });
+        targets
+    }
+
+    fn toggle_multi(&mut self, idx: Vec<usize>) {
+        if let Some(pos) = self.multi.iter().position(|m| *m == idx) {
+            self.multi.remove(pos);
+        } else {
+            self.multi.push(idx);
+        }
+    }
+
+    fn export(&mut self, lang: crate::i18n::Language) {
+        let Some(root) = self.root.as_ref() else {
+            return;
+        };
+        let node = node_at(root, &self.current);
+        let base = path_at(&self.root_path, root, &self.current);
+        let stem: String = node
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(lang.t("export.title"))
+            .set_file_name(format!("{stem}.csv"))
+            .add_filter("CSV", &["csv"])
+            .add_filter("JSON", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        let json = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let result = std::fs::File::create(&path).and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            if json {
+                crate::export::write_json(&mut out, node)?;
+            } else {
+                crate::export::write_csv(&mut out, &base, node)?;
+            }
+            std::io::Write::flush(&mut out)
+        });
+        match result {
+            Ok(()) => {
+                self.status = Text::value("export.done", "name", crate::model::file_name(&path));
+            }
+            Err(error) => {
+                self.error = Some(Text::value("export.error", "error", error));
+                self.status = "common.error".into();
+            }
+        }
+        self.status_at = Some(Instant::now());
     }
 
     fn draw_header(&mut self, ctx: &egui::Context) -> (bool, bool) {
@@ -334,19 +559,21 @@ impl SpaceFileMap {
                         TextEdit::singleline(&mut self.path_input)
                             .hint_text(lang.t("header.path"))
                             .desired_width(field_width.max(40.0))
-                            .margin(Margin::symmetric(8, 7)),
+                            .margin(Margin::symmetric(8, 7))
+                            .min_size(Vec2::new(0.0, CONTROL_H))
+                            .vertical_align(egui::Align::Center),
                     );
                     scan |= edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     pick = ui
                         .add_enabled(
                             !self.busy,
-                            Button::new(browse).min_size(Vec2::new(browse_width, 32.0)),
+                            Button::new(browse).min_size(Vec2::new(browse_width, CONTROL_H)),
                         )
                         .clicked();
 
                     if self.busy {
                         if ui
-                            .add(Button::new(action).min_size(Vec2::new(action_width, 32.0)))
+                            .add(Button::new(action).min_size(Vec2::new(action_width, CONTROL_H)))
                             .clicked()
                         {
                             self.cancel_scan();
@@ -357,7 +584,7 @@ impl SpaceFileMap {
                                 !self.path_input.trim().is_empty(),
                                 Button::new(RichText::new(action).color(BG))
                                     .fill(ACCENT)
-                                    .min_size(Vec2::new(action_width, 32.0)),
+                                    .min_size(Vec2::new(action_width, CONTROL_H)),
                             )
                             .clicked();
                     }
@@ -385,7 +612,8 @@ impl SpaceFileMap {
                     if ui
                         .add_enabled(
                             !self.current.is_empty(),
-                            Button::new(lang.t("dashboard.up")).min_size(Vec2::new(54.0, 28.0)),
+                            Button::new(lang.t("dashboard.up"))
+                                .min_size(Vec2::new(64.0, CONTROL_H)),
                         )
                         .on_hover_text(lang.t("dashboard.upHint"))
                         .clicked()
@@ -440,7 +668,7 @@ impl SpaceFileMap {
                                     !compact_inspector && self.mode == view,
                                     lang.t(label),
                                 )
-                                .min_size(Vec2::new(66.0, 30.0)),
+                                .min_size(Vec2::new(76.0, CONTROL_H)),
                             )
                             .clicked()
                         {
@@ -453,7 +681,7 @@ impl SpaceFileMap {
                     if ui
                         .add(
                             Button::selectable(self.show_inspector, lang.t("dashboard.summary"))
-                                .min_size(Vec2::new(88.0, 30.0)),
+                                .min_size(Vec2::new(100.0, CONTROL_H)),
                         )
                         .on_hover_text(lang.t("dashboard.summaryHint"))
                         .clicked()
@@ -462,25 +690,48 @@ impl SpaceFileMap {
                     }
                     ui.add_space(8.0);
                     ui.add_enabled_ui(wide || !self.show_inspector, |ui| {
-                        let width =
-                            (ui.available_width() - 32.0 - ui.spacing().item_spacing.x - 16.0)
-                                .clamp(40.0, 300.0);
+                        let width = (ui.available_width()
+                            - 2.0 * CONTROL_H
+                            - 2.0 * ui.spacing().item_spacing.x
+                            - 16.0)
+                            .clamp(40.0, 300.0);
                         ui.add(
                             TextEdit::singleline(&mut self.search_query)
+                                .id(search_id())
                                 .hint_text(lang.t("dashboard.filter"))
                                 .desired_width(width)
-                                .margin(Margin::symmetric(8, 6)),
+                                .margin(Margin::symmetric(8, 7))
+                                .min_size(Vec2::new(0.0, CONTROL_H))
+                                .vertical_align(egui::Align::Center),
                         )
                         .on_hover_text(lang.t("dashboard.filterHint"));
                         if ui
                             .add_enabled(
                                 !self.search_query.is_empty(),
-                                Button::new("×").min_size(Vec2::new(32.0, 30.0)),
+                                Button::new("×").min_size(Vec2::new(CONTROL_H, CONTROL_H)),
                             )
                             .on_hover_text(lang.t("dashboard.clearFilter"))
                             .clicked()
                         {
                             self.search_query.clear();
+                        }
+                    });
+                    let more = ui.add(Button::new("").min_size(Vec2::splat(CONTROL_H)));
+                    let center = more.rect.center();
+                    for dx in [-5.0_f32, 0.0, 5.0] {
+                        ui.painter()
+                            .circle_filled(center + Vec2::new(dx, 0.0), 1.7, TEXT);
+                    }
+                    egui::Popup::menu(&more).show(|ui| {
+                        ui.checkbox(&mut self.show_hidden, lang.t("dashboard.hidden"))
+                            .on_hover_text(lang.t("dashboard.hiddenHint"));
+                        if ui
+                            .button(lang.t("dashboard.export"))
+                            .on_hover_text(lang.t("dashboard.exportHint"))
+                            .clicked()
+                        {
+                            self.export_request = true;
+                            ui.close();
                         }
                     });
                 });
@@ -606,7 +857,53 @@ impl SpaceFileMap {
         .inner
     }
 
-    fn draw_footer(&self, ctx: &egui::Context) {
+    fn draw_multi_bar(&mut self, ctx: &egui::Context) {
+        if self.multi.is_empty() || self.root.is_none() {
+            return;
+        }
+        let lang = self.settings.language;
+        let targets = self.trash_targets();
+        let size: u64 = targets.iter().map(|t| t.size).sum();
+        let text = format!(
+            "{}  ·  {}",
+            lang.plural("multi.selected", self.multi.len() as u64),
+            lang.size(size)
+        );
+        let mut trash = false;
+        let mut clear = false;
+        egui::TopBottomPanel::top("multi_bar")
+            .frame(
+                Frame::default()
+                    .fill(CARD)
+                    .inner_margin(Margin::symmetric(14, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(text).font(sb(12.5)).color(TEXT));
+                    trash = ui
+                        .add(
+                            Button::new(
+                                RichText::new(lang.t("trash.moveEllipsis"))
+                                    .color(Color32::from_rgb(36, 13, 15)),
+                            )
+                            .fill(RED)
+                            .min_size(Vec2::new(0.0, CONTROL_H)),
+                        )
+                        .clicked();
+                    clear = ui
+                        .add(Button::new(lang.t("multi.clear")).min_size(Vec2::new(0.0, CONTROL_H)))
+                        .clicked();
+                });
+            });
+        if trash {
+            self.pending_delete = targets;
+        }
+        if clear {
+            self.multi.clear();
+        }
+    }
+
+    fn draw_footer(&mut self, ctx: &egui::Context) {
         let lang = self.settings.language;
         let fresh = self
             .status_at
@@ -616,7 +913,11 @@ impl SpaceFileMap {
         }
         let (text, help) = if self.busy {
             (
-                lang.plural("scan.progress", self.progress_count as u64),
+                format!(
+                    "{}  ·  {}",
+                    lang.plural("scan.progress", self.progress_count as u64),
+                    lang.size(self.progress_bytes)
+                ),
                 self.progress_path.clone(),
             )
         } else if fresh.is_some() || self.root.is_none() {
@@ -625,7 +926,11 @@ impl SpaceFileMap {
         } else {
             (
                 lang.t("dashboard.clickHint").into(),
-                lang.t("dashboard.contextHint").into(),
+                format!(
+                    "{}\n{}",
+                    lang.t("dashboard.contextHint"),
+                    lang.t("dashboard.shortcutsHint")
+                ),
             )
         };
         egui::TopBottomPanel::bottom("footer")
@@ -651,14 +956,41 @@ impl SpaceFileMap {
                             help.push('\n');
                             help.push_str(lang.t("scan.skippedMac"));
                         }
-                        ui.label(
-                            RichText::new(lang.t("scan.partial"))
-                                .size(11.5)
-                                .color(Color32::from_rgb(244, 190, 110)),
-                        )
-                        .on_hover_text(help);
+                        help.push('\n');
+                        help.push_str(lang.t("scan.skippedListHint"));
+                        if ui
+                            .add(
+                                Label::new(
+                                    RichText::new(lang.t("scan.partial"))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(244, 190, 110)),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(help)
+                            .clicked()
+                        {
+                            self.skipped_open = true;
+                        }
                     }
                     let version = format!("v{APP_VERSION}");
+                    let disk =
+                        self.disk
+                            .filter(|_| ui.available_width() > 460.0)
+                            .map(|(total, free)| {
+                                lang.format(
+                                    "disk.free",
+                                    &[("free", &lang.size(free)), ("total", &lang.size(total))],
+                                )
+                            });
+                    let disk_width = disk.as_ref().map_or(0.0, |text| {
+                        ui.painter()
+                            .layout_no_wrap(text.clone(), egui::FontId::proportional(11.0), DIM)
+                            .size()
+                            .x
+                            + ui.spacing().item_spacing.x
+                    });
                     let version_width = ui
                         .painter()
                         .layout_no_wrap(version.clone(), egui::FontId::proportional(11.0), DIM)
@@ -666,7 +998,10 @@ impl SpaceFileMap {
                         .x;
                     ui.add_sized(
                         [
-                            ui.available_width() - version_width - ui.spacing().item_spacing.x,
+                            ui.available_width()
+                                - version_width
+                                - disk_width
+                                - ui.spacing().item_spacing.x,
                             16.0,
                         ],
                         Label::new(RichText::new(text).size(11.5).color(DIM))
@@ -674,6 +1009,9 @@ impl SpaceFileMap {
                             .halign(egui::Align::Min),
                     )
                     .on_hover_text(help);
+                    if let Some(disk) = disk {
+                        ui.label(RichText::new(disk).size(11.0).color(DIM));
+                    }
                     ui.label(RichText::new(version).size(11.0).color(DIM));
                 });
             });
@@ -691,7 +1029,7 @@ impl SpaceFileMap {
                 if ui
                     .add(
                         Button::selectable(self.inspector_tab == tab, lang.t(label))
-                            .min_size(Vec2::new(0.0, 28.0)),
+                            .min_size(Vec2::new(0.0, CONTROL_H)),
                     )
                     .clicked()
                 {
@@ -778,8 +1116,11 @@ impl SpaceFileMap {
 
                             self.draw_welcome_intro(ui, compact);
                             ui.add_space(if compact { 10.0 } else { 18.0 });
-                            pick =
-                                accent_button(ui, lang.t("welcome.choose"), Vec2::new(196.0, 36.0));
+                            pick = accent_button(
+                                ui,
+                                lang.t("welcome.choose"),
+                                Vec2::new(196.0, CONTROL_H),
+                            );
                             ui.add_space(5.0);
                             ui.label(RichText::new(lang.t("welcome.drop")).size(12.0).color(DIM));
                             ui.add_space(if compact { 11.0 } else { 20.0 });
@@ -799,6 +1140,8 @@ impl SpaceFileMap {
                                         let count = self.quick.len().max(1) as f32;
                                         let gap = 6.0;
                                         ui.spacing_mut().item_spacing.x = gap;
+                                        // Celle strette: padding laterale ridotto per non troncare le etichette.
+                                        ui.spacing_mut().button_padding.x = 6.0;
                                         let cell = ((ui.available_width() - (count - 1.0) * gap)
                                             / count)
                                             .min(156.0)
@@ -810,7 +1153,7 @@ impl SpaceFileMap {
                                         for (label, path) in &self.quick {
                                             if ui
                                                 .add_sized(
-                                                    [cell, 30.0],
+                                                    [cell, CONTROL_H],
                                                     Button::new(lang.t(label)).truncate(),
                                                 )
                                                 .on_hover_text(path.display().to_string())
@@ -869,82 +1212,204 @@ impl SpaceFileMap {
         let installed = *self
             .menu_installed
             .get_or_insert_with(context_menu_installed);
-        let modal = egui::Modal::new(egui::Id::new("settings")).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 64.0).min(380.0));
-            ui.heading(lang.t("settings.title"));
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.t("settings.language"));
-                egui::ComboBox::from_id_salt("language")
-                    .selected_text(lang.native_name())
-                    .show_ui(ui, |ui| {
-                        for language in Language::ALL {
-                            if ui
-                                .selectable_label(lang == language, language.native_name())
-                                .clicked()
-                                && lang != language
-                            {
-                                self.settings.language = language;
-                                self.settings_message = self.settings.save().err().map(|error| {
-                                    (Text::value("settings.saveError", "error", error), true)
-                                });
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                                    language.t("app.title").into(),
-                                ));
-                                ctx.request_repaint();
-                            }
-                        }
-                    });
-            });
-            ui.separator();
-            ui.label(RichText::new(lang.t("settings.contextMenu")).strong());
-            ui.label(lang.t("settings.contextDescription"));
-            if ui
-                .button(lang.t(if installed {
-                    "settings.removeMenu"
-                } else {
-                    "settings.addMenu"
-                }))
-                .clicked()
-            {
-                self.settings_message = Some(
-                    match if installed {
-                        uninstall_context_menu()
-                    } else {
-                        install_context_menu()
-                    } {
-                        Ok(()) => {
-                            self.menu_installed = Some(!installed);
-                            (
-                                if installed {
-                                    "settings.menuRemoved"
-                                } else {
-                                    "settings.menuAdded"
+        let modal = egui::Modal::new(egui::Id::new("settings"))
+            .frame(modal_frame(ctx))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 12.0);
+                ui.set_width((ctx.screen_rect().width() - 96.0).clamp(200.0, 420.0));
+                ui.heading(lang.t("settings.title"));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(lang.t("settings.language"));
+                    egui::ComboBox::from_id_salt("language")
+                        .selected_text(lang.native_name())
+                        .show_ui(ui, |ui| {
+                            for language in Language::ALL {
+                                if ui
+                                    .selectable_label(lang == language, language.native_name())
+                                    .clicked()
+                                    && lang != language
+                                {
+                                    self.settings.language = language;
+                                    self.settings_message =
+                                        self.settings.save().err().map(|error| {
+                                            (
+                                                Text::value("settings.saveError", "error", error),
+                                                true,
+                                            )
+                                        });
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                                        language.t("app.title").into(),
+                                    ));
+                                    ctx.request_repaint();
                                 }
-                                .into(),
-                                false,
-                            )
-                        }
-                        Err(error) => (error, true),
-                    },
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(RichText::new(lang.t("settings.contextMenu")).strong());
+                ui.add(Label::new(lang.t("settings.contextDescription")).wrap());
+                if ui
+                    .button(lang.t(if installed {
+                        "settings.removeMenu"
+                    } else {
+                        "settings.addMenu"
+                    }))
+                    .clicked()
+                {
+                    self.settings_message = Some(
+                        match if installed {
+                            uninstall_context_menu()
+                        } else {
+                            install_context_menu()
+                        } {
+                            Ok(()) => {
+                                self.menu_installed = Some(!installed);
+                                (
+                                    if installed {
+                                        "settings.menuRemoved"
+                                    } else {
+                                        "settings.menuAdded"
+                                    }
+                                    .into(),
+                                    false,
+                                )
+                            }
+                            Err(error) => (error, true),
+                        },
+                    );
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.hyperlink_to(
+                    lang.t("settings.github"),
+                    "https://github.com/cioni03/SpaceFileMap",
                 );
-            }
-            ui.separator();
-            ui.hyperlink_to(
-                lang.t("settings.github"),
-                "https://github.com/cioni03/SpaceFileMap",
-            );
-            if let Some((message, error)) = &self.settings_message {
-                ui.colored_label(if *error { RED } else { ACCENT_2 }, message.render(lang));
-            }
-            ui.add_space(8.0);
-            ui.button(lang.t("common.close")).clicked()
-        });
+                if let Some((message, error)) = &self.settings_message {
+                    ui.colored_label(if *error { RED } else { ACCENT_2 }, message.render(lang));
+                }
+                ui.add_space(10.0);
+                ui.button(lang.t("common.close")).clicked()
+            });
         if modal.inner || modal.should_close() {
             self.settings_open = false;
             self.menu_installed = None;
             self.settings_message = None;
         }
+    }
+}
+
+impl SpaceFileMap {
+    fn draw_skipped(&mut self, ctx: &egui::Context) {
+        let lang = self.settings.language;
+        let skipped = self.root.as_ref().map_or(0, |root| root.stats().skipped);
+        let modal = egui::Modal::new(egui::Id::new("skipped"))
+            .frame(modal_frame(ctx))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                ui.set_width((ctx.screen_rect().width() - 64.0).clamp(220.0, 460.0));
+                ui.heading(lang.t("scan.skippedTitle"));
+                ui.add(
+                    Label::new(RichText::new(lang.plural("scan.skipped", skipped)).color(DIM))
+                        .wrap(),
+                );
+                ui.add_space(6.0);
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for path in &self.skipped_paths {
+                        ui.add(Label::new(RichText::new(path).size(12.0)).truncate())
+                            .on_hover_text(path);
+                    }
+                    let hidden = skipped.saturating_sub(self.skipped_paths.len() as u64);
+                    if hidden > 0 {
+                        ui.label(RichText::new(lang.plural("scan.skippedMore", hidden)).color(DIM));
+                    }
+                });
+                ui.add_space(8.0);
+                let mut close = false;
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(target_os = "macos")]
+                    if ui.button(lang.t("scan.grantAccess")).clicked() {
+                        crate::platform::open_privacy_settings();
+                    }
+                    close = ui.button(lang.t("common.close")).clicked();
+                });
+                close
+            });
+        if modal.inner || modal.should_close() {
+            self.skipped_open = false;
+        }
+    }
+
+    /// Scorciatoie da tastiera. Restituisce `true` se l'utente ha chiesto di scegliere una cartella.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        let mut pick = false;
+        let typing = ctx.wants_keyboard_input();
+        let consume = |mods: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(mods, key));
+
+        if consume(Modifiers::COMMAND, Key::O) {
+            pick = true;
+        }
+        if self.root.is_none() {
+            return pick;
+        }
+        if consume(Modifiers::COMMAND, Key::F) {
+            ctx.memory_mut(|m| m.request_focus(search_id()));
+        }
+        if consume(Modifiers::ALT, Key::ArrowLeft) || consume(Modifiers::COMMAND, Key::OpenBracket)
+        {
+            self.go_back();
+        }
+        if consume(Modifiers::ALT, Key::ArrowRight)
+            || consume(Modifiers::COMMAND, Key::CloseBracket)
+        {
+            self.go_forward();
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if typing {
+                self.search_query.clear();
+            } else if !self.multi.is_empty() {
+                self.multi.clear();
+            } else if self.selected.is_some() {
+                self.selected = None;
+            } else {
+                self.search_query.clear();
+            }
+        }
+        if typing {
+            return pick;
+        }
+        if consume(Modifiers::COMMAND, Key::A) {
+            self.select_all();
+        }
+        if consume(Modifiers::NONE, Key::Delete) || consume(Modifiers::COMMAND, Key::Backspace) {
+            let targets = self.trash_targets();
+            if !targets.is_empty() {
+                self.pending_delete = targets;
+            }
+        }
+        for (key, step) in [
+            (Key::ArrowUp, -1),
+            (Key::ArrowLeft, -1),
+            (Key::ArrowDown, 1),
+            (Key::ArrowRight, 1),
+        ] {
+            if consume(Modifiers::NONE, key) {
+                self.move_selection(step);
+            }
+        }
+        if consume(Modifiers::NONE, Key::Enter) {
+            if let Some(info) = self.selected.clone() {
+                if info.dir {
+                    self.navigate(info.idx);
+                } else if let Err(e) = open_file(Path::new(&info.path)) {
+                    self.error = Some(Text::value("actions.openError", "error", e));
+                }
+            }
+        }
+        pick
     }
 }
 
@@ -958,8 +1423,9 @@ impl eframe::App for SpaceFileMap {
         if let Some(rx) = &self.receiver {
             loop {
                 match rx.try_recv() {
-                    Ok(Message::Progress(count, path)) => {
+                    Ok(Message::Progress(count, bytes, path)) => {
                         self.progress_count = count;
+                        self.progress_bytes = bytes;
                         self.progress_path = path;
                     }
                     Ok(message) => {
@@ -971,7 +1437,15 @@ impl eframe::App for SpaceFileMap {
                                 root,
                                 count,
                                 root_path,
+                                skipped_paths,
                             } => {
+                                self.skipped_paths = skipped_paths;
+                                self.skipped_open = false;
+                                self.back.clear();
+                                self.forward.clear();
+                                self.multi.clear();
+                                self.disk = disk_space(&root_path).or(self.disk);
+                                self.nav_at = None;
                                 self.status = Text::count("scan.complete", count as u64);
                                 self.status_at = Some(Instant::now());
                                 self.path_input = root_path.display().to_string();
@@ -980,7 +1454,7 @@ impl eframe::App for SpaceFileMap {
                                 self.current.clear();
                                 self.selected = None;
                                 self.hover = None;
-                                self.pending_delete = None;
+                                self.pending_delete.clear();
                                 self.search_query.clear();
                                 self.results_id = self.results_id.wrapping_add(1);
                                 self.scan_secs = Some(self.scan_start.elapsed().as_secs_f64());
@@ -1009,7 +1483,7 @@ impl eframe::App for SpaceFileMap {
         }
 
         // Drag & drop di una cartella.
-        if !self.busy && self.pending_delete.is_none() {
+        if !self.busy && self.pending_delete.is_empty() {
             let dropped = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -1025,6 +1499,7 @@ impl eframe::App for SpaceFileMap {
         let wide = ctx.screen_rect().width() >= SIDEBAR_MIN_WIDTH;
         let (mut pick_folder, scan_now) = self.draw_header(ctx);
         self.draw_navigation(ctx, wide);
+        self.draw_multi_bar(ctx);
         self.draw_footer(ctx);
 
         let mut out = FrameOutput::default();
@@ -1070,31 +1545,52 @@ impl eframe::App for SpaceFileMap {
                 if self.root.is_some() && !wide && self.show_inspector {
                     self.draw_inspector(ui, false, &mut out);
                 } else if let Some(root) = self.root.as_ref() {
-                    if self.mode == View::Map {
-                        draw_map(
-                            ui,
-                            &self.root_path,
-                            root,
-                            &self.current,
-                            &self.search_query,
-                            self.selected.as_ref().map(|info| info.idx.as_slice()),
-                            &mut out,
-                        );
+                    let opts = ViewOpts {
+                        show_hidden: self.show_hidden,
+                        multi: &self.multi,
+                    };
+                    // Breve dissolvenza quando si cambia cartella, per non perdere l'orientamento.
+                    let fade = self.nav_at.map_or(1.0, |at| {
+                        (at.elapsed().as_secs_f32() / NAV_FADE_SECS).min(1.0)
+                    });
+                    if fade < 1.0 {
+                        ctx.request_repaint();
                     } else {
-                        ui.push_id((self.results_id, &self.current, &self.search_query), |ui| {
-                            draw_list(
+                        self.nav_at = None;
+                    }
+                    ui.scope(|ui| {
+                        ui.set_opacity(0.3 + 0.7 * fade);
+                        if self.mode == View::Map {
+                            draw_map(
                                 ui,
                                 &self.root_path,
                                 root,
                                 &self.current,
                                 &self.search_query,
-                                &mut self.sort_col,
-                                &mut self.sort_order,
                                 self.selected.as_ref().map(|info| info.idx.as_slice()),
+                                opts,
                                 &mut out,
                             );
-                        });
-                    }
+                        } else {
+                            ui.push_id(
+                                (self.results_id, &self.current, &self.search_query),
+                                |ui| {
+                                    draw_list(
+                                        ui,
+                                        &self.root_path,
+                                        root,
+                                        &self.current,
+                                        &self.search_query,
+                                        &mut self.sort_col,
+                                        &mut self.sort_order,
+                                        self.selected.as_ref().map(|info| info.idx.as_slice()),
+                                        opts,
+                                        &mut out,
+                                    );
+                                },
+                            );
+                        }
+                    });
                 } else {
                     pick_folder |= self.draw_welcome(ui);
                 }
@@ -1108,58 +1604,123 @@ impl eframe::App for SpaceFileMap {
         if out.show_list {
             self.mode = View::List;
         }
+        if let Some(idx) = out.toggle.take() {
+            self.toggle_multi(idx);
+        }
         if let Some(info) = out.delete {
-            self.pending_delete = Some(info);
+            self.pending_delete = vec![info];
         }
 
-        let modal_open = self.pending_delete.is_some() || self.settings_open;
-        if let Some(req) = self.pending_delete.as_ref() {
-            let modal = egui::Modal::new(egui::Id::new("confirm_trash")).show(ctx, |ui| {
-                ui.set_width((ctx.screen_rect().width() - 64.0).clamp(220.0, 420.0));
-                ui.heading(lang.t("trash.confirm"));
-                ui.add(Label::new(RichText::new(&req.name).font(sb(14.5))).truncate())
-                    .on_hover_text(&req.name);
-                ui.label(RichText::new(lang.size(req.size)).color(DIM));
-                ui.add(Label::new(RichText::new(&req.path).color(DIM)).truncate())
-                    .on_hover_text(&req.path);
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    let cancel = ui
-                        .add(Button::new(lang.t("common.cancel")).min_size(Vec2::new(0.0, 30.0)))
-                        .clicked();
-                    let confirm = ui
-                        .add(
-                            Button::new(
-                                RichText::new(lang.t("trash.move"))
-                                    .color(Color32::from_rgb(36, 13, 15)),
+        let modal_open = !self.pending_delete.is_empty() || self.settings_open || self.skipped_open;
+        if !modal_open {
+            pick_folder |= self.handle_shortcuts(ctx) && !self.busy;
+        }
+        let modal_open = modal_open || !self.pending_delete.is_empty();
+        if !self.pending_delete.is_empty() {
+            let total: u64 = self.pending_delete.iter().map(|req| req.size).sum();
+            let protected = self
+                .pending_delete
+                .iter()
+                .any(|req| is_protected_path(Path::new(&req.path)));
+            let modal = egui::Modal::new(egui::Id::new("confirm_trash"))
+                .frame(modal_frame(ctx))
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                    ui.set_width((ctx.screen_rect().width() - 64.0).clamp(220.0, 420.0));
+                    let many = self.pending_delete.len() > 1;
+                    ui.heading(if many {
+                        lang.plural("trash.confirmMany", self.pending_delete.len() as u64)
+                    } else {
+                        lang.t("trash.confirm").to_owned()
+                    });
+                    for req in self.pending_delete.iter().take(5) {
+                        ui.add(Label::new(RichText::new(&req.name).font(sb(14.5))).truncate())
+                            .on_hover_text(&req.path);
+                    }
+                    if many {
+                        if self.pending_delete.len() > 5 {
+                            let more = (self.pending_delete.len() - 5) as u64;
+                            ui.label(RichText::new(lang.plural("trash.andMore", more)).color(DIM));
+                        }
+                        ui.label(RichText::new(lang.size(total)).color(DIM));
+                    } else {
+                        let req = &self.pending_delete[0];
+                        ui.label(RichText::new(lang.size(req.size)).color(DIM));
+                        ui.add(Label::new(RichText::new(&req.path).color(DIM)).truncate())
+                            .on_hover_text(&req.path);
+                    }
+                    if protected {
+                        ui.add_space(6.0);
+                        ui.add(
+                            Label::new(RichText::new(lang.t("trash.protected")).color(RED)).wrap(),
+                        );
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let cancel = ui
+                            .add(
+                                Button::new(lang.t("common.cancel"))
+                                    .min_size(Vec2::new(0.0, CONTROL_H)),
                             )
-                            .fill(RED)
-                            .min_size(Vec2::new(0.0, 30.0)),
-                        )
-                        .clicked();
-                    (confirm, cancel)
-                })
-                .inner
-            });
+                            .clicked();
+                        let confirm = ui
+                            .add(
+                                Button::new(
+                                    RichText::new(lang.t("trash.move"))
+                                        .color(Color32::from_rgb(36, 13, 15)),
+                                )
+                                .fill(RED)
+                                .min_size(Vec2::new(0.0, CONTROL_H)),
+                            )
+                            .clicked();
+                        (confirm, cancel)
+                    })
+                    .inner
+                });
             let (confirm, cancel) = modal.inner;
             if confirm {
-                let req = self.pending_delete.take().unwrap();
-                // Il risultato può essere sostituito solo da una nuova scansione.
-                if delete_to_trash(Path::new(&req.path)) {
-                    if let Some(root) = self.root.as_mut() {
-                        remove_child(root, &req.idx);
+                let mut requests = std::mem::take(&mut self.pending_delete);
+                // Dall'ultimo al primo: rimuovere un nodo sposta gli indici dei successivi.
+                requests.sort_by(|a, b| b.idx.cmp(&a.idx));
+                let total_requests = requests.len();
+                let mut done = 0usize;
+                let mut last_name = String::new();
+                for req in requests {
+                    // Il risultato può essere sostituito solo da una nuova scansione.
+                    if delete_to_trash(Path::new(&req.path)) {
+                        if let Some(root) = self.root.as_mut() {
+                            remove_child(root, &req.idx);
+                        }
+                        done += 1;
+                        last_name = req.name;
                     }
-                    self.selected = None;
-                    self.hover = None;
-                    self.status = Text::value("trash.moved", "name", truncate(&req.name, 30));
+                }
+                self.selected = None;
+                self.hover = None;
+                self.multi.clear();
+                if done == total_requests && done == 1 {
+                    self.status = Text::value("trash.moved", "name", truncate(&last_name, 30));
+                } else if done == total_requests {
+                    self.status = Text::count("trash.movedMany", done as u64);
                 } else {
-                    self.error = Some(Text::value("trash.error", "name", truncate(&req.name, 30)));
+                    self.error = Some(Text::count(
+                        "trash.partialError",
+                        (total_requests - done) as u64,
+                    ));
                     self.status = "trash.failed".into();
                 }
                 self.status_at = Some(Instant::now());
             } else if cancel || modal.should_close() {
-                self.pending_delete = None;
+                self.pending_delete.clear();
             }
+        }
+
+        if self.skipped_open {
+            self.draw_skipped(ctx);
+        }
+
+        if std::mem::take(&mut self.export_request) {
+            self.export(lang);
         }
 
         if pick_folder && !self.busy {
@@ -1209,7 +1770,7 @@ impl eframe::App for SpaceFileMap {
         }
         if self.settings_open {
             self.draw_settings(ctx);
-        } else if self.pending_delete.is_none() {
+        } else if self.pending_delete.is_empty() && !self.skipped_open {
             self.updates
                 .draw(ctx, !self.busy && self.scan_workers.is_empty());
         }
@@ -1269,7 +1830,7 @@ mod tests {
         width: f32,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        draw_sized(app, ctx, Vec2::new(width, 420.0), events)
+        draw_sized(app, ctx, Vec2::new(width, 480.0), events)
     }
 
     fn draw_sized(
@@ -1336,6 +1897,64 @@ mod tests {
         draw(app, ctx, width, vec![egui::Event::PointerMoved(pos)]);
         draw(app, ctx, width, vec![button(true)]);
         draw(app, ctx, width, vec![button(false)])
+    }
+
+    fn tree() -> SpaceFileMap {
+        let file = |name: &str, size| Node::new_file(name.into(), size, Cat::Doc);
+        let sub = Node::new_dir(
+            "sub".into(),
+            30,
+            vec![file("b.txt", 20), file(".hidden", 10)],
+            Stats::default(),
+        );
+        SpaceFileMap {
+            root: Some(Node::new_dir(
+                "root".into(),
+                130,
+                vec![sub, file("a.txt", 100)],
+                Stats::default(),
+            )),
+            root_path: PathBuf::from("/root"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn history_goes_back_and_forward_and_skips_deleted_folders() {
+        let mut app = tree();
+        app.navigate(vec![0]);
+        assert_eq!(app.back, vec![Vec::<usize>::new()]);
+        app.go_back();
+        assert!(app.current.is_empty());
+        app.go_forward();
+        assert_eq!(app.current, vec![0]);
+        app.back.push(vec![9, 9]);
+        app.go_back();
+        assert!(app.current.is_empty(), "stale history entries are ignored");
+    }
+
+    #[test]
+    fn arrows_move_selection_between_visible_siblings() {
+        let mut app = tree();
+        app.move_selection(1);
+        assert_eq!(app.selected.as_ref().unwrap().idx, vec![0]);
+        app.move_selection(1);
+        assert_eq!(app.selected.as_ref().unwrap().idx, vec![1]);
+        app.move_selection(1);
+        assert_eq!(app.selected.as_ref().unwrap().idx, vec![1]);
+        app.show_hidden = false;
+        app.navigate(vec![0]);
+        assert_eq!(app.visible_children(), vec![0]);
+    }
+
+    #[test]
+    fn trash_targets_drop_items_inside_selected_folders() {
+        let mut app = tree();
+        app.multi = vec![vec![0], vec![0, 0], vec![1]];
+        let targets: Vec<_> = app.trash_targets().into_iter().map(|t| t.idx).collect();
+        assert_eq!(targets, vec![vec![0], vec![1]]);
+        app.toggle_multi(vec![1]);
+        assert_eq!(app.multi.len(), 2);
     }
 
     #[test]
@@ -1664,7 +2283,7 @@ mod tests {
             "folders.downloads",
             "folders.applications",
         ];
-        for size in [Vec2::new(560.0, 420.0), Vec2::new(1180.0, 760.0)] {
+        for size in [Vec2::new(560.0, 480.0), Vec2::new(1180.0, 760.0)] {
             let ctx = egui::Context::default();
             crate::ui::theme::install_fonts(&ctx);
             crate::ui::theme::install_theme(&ctx);

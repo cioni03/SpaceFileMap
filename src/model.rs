@@ -177,11 +177,12 @@ impl Node {
 }
 
 pub enum Message {
-    Progress(usize, String),
+    Progress(usize, u64, String),
     Done {
         root: Node,
         count: usize,
         root_path: PathBuf,
+        skipped_paths: Vec<String>,
     },
     Failed(Text),
     Cancelled,
@@ -222,6 +223,29 @@ pub enum SortColumn {
 pub enum SortOrder {
     Ascending,
     Descending,
+}
+
+/// Nomi che iniziano con un punto: nascosti per convenzione su macOS e Linux.
+pub fn is_hidden(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// Filtro condiviso da mappa, elenco e navigazione da tastiera.
+pub fn is_visible(name: &str, query_lower: &str, show_hidden: bool) -> bool {
+    (show_hidden || !is_hidden(name))
+        && (query_lower.is_empty() || name.to_lowercase().contains(query_lower))
+}
+
+/// Verifica che un percorso di indici esista ancora nell'albero.
+pub fn path_exists(root: &Node, idx: &[usize]) -> bool {
+    let mut cur = root;
+    for &i in idx {
+        match cur.children().get(i) {
+            Some(n) => cur = n,
+            None => return false,
+        }
+    }
+    true
 }
 
 pub fn file_name(path: &Path) -> String {

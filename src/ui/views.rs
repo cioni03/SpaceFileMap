@@ -1,12 +1,12 @@
 use super::language;
 use crate::{
     i18n::{Language, Text},
-    model::{node_at, path_at, Action, Cat, Info, Node, SortColumn, SortOrder, CATS},
+    model::{is_visible, node_at, path_at, Action, Cat, Info, Node, SortColumn, SortOrder, CATS},
     platform::{copy_file_to_clipboard, reveal_in_file_manager, PASTE_KEY, REVEAL_KEY},
     treemap::squarify,
     ui::{
         components::{cell_text, paint_folder_icon, tile_text},
-        theme::{sb, DIM, HOVER_ROW, MAP_BG, PANEL, RED, STROKE, TEXT},
+        theme::{sb, CONTROL_H, DIM, HOVER_ROW, MAP_BG, PANEL, RED, STROKE, TEXT},
     },
 };
 use eframe::egui::{
@@ -24,6 +24,20 @@ pub struct FrameOutput {
     pub status: Option<Text>,
     pub delete: Option<Info>,
     pub show_list: bool,
+    /// Elemento da aggiungere o togliere dalla selezione multipla (Cmd/Ctrl+clic).
+    pub toggle: Option<Vec<usize>>,
+}
+
+/// Opzioni di visualizzazione condivise da mappa ed elenco.
+#[derive(Clone, Copy)]
+pub struct ViewOpts<'a> {
+    pub show_hidden: bool,
+    pub multi: &'a [Vec<usize>],
+}
+
+/// Clic con Cmd (macOS) o Ctrl (Windows/Linux): gestisce la selezione multipla.
+fn multi_click(resp: &egui::Response) -> bool {
+    resp.clicked() && resp.ctx.input(|i| i.modifiers.command)
 }
 
 pub struct MapCtx<'a> {
@@ -38,6 +52,8 @@ pub struct MapCtx<'a> {
     pub copy: &'a mut Option<String>,
     pub status: &'a mut Option<Text>,
     pub delete: &'a mut Option<Info>,
+    pub toggle: &'a mut Option<Vec<usize>>,
+    pub opts: ViewOpts<'a>,
 }
 
 pub fn info_for(root_path: &Path, root: &Node, pct: f32, idx: &[usize]) -> Info {
@@ -130,6 +146,7 @@ pub fn item_context_menu(
 
 const CLUSTER_INDEX: usize = usize::MAX;
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_map(
     ui: &mut egui::Ui,
     root_path: &Path,
@@ -137,6 +154,7 @@ pub fn draw_map(
     base: &[usize],
     search_query: &str,
     selected: Option<&[usize]>,
+    opts: ViewOpts,
     out: &mut FrameOutput,
 ) {
     let lang = language(ui.ctx());
@@ -159,7 +177,7 @@ pub fn draw_map(
         .children()
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.size > 0 && (query.is_empty() || c.name.to_lowercase().contains(&query)))
+        .filter(|(_, c)| c.size > 0 && is_visible(&c.name, &query, opts.show_hidden))
         .map(|(i, c)| (i, c.size))
         .collect();
 
@@ -206,6 +224,8 @@ pub fn draw_map(
         copy: &mut out.copy,
         status: &mut out.status,
         delete: &mut out.delete,
+        toggle: &mut out.toggle,
+        opts,
     };
     let inner = rect.shrink(5.0);
     for (child_idx, seg) in squarify(inner, &items) {
@@ -301,6 +321,26 @@ fn folder_share(lang: Language, size: u64, pct: f32) -> String {
     )
 }
 
+/// Tooltip della mappa: nome, quota sul genitore, quota sul totale, contenuto e percorso.
+fn tile_tooltip(lang: Language, child: &Node, pct: f32, total: u64, path: &Path) -> String {
+    let of_total = if total > 0 {
+        child.size as f64 * 100.0 / total as f64
+    } else {
+        0.0
+    };
+    let mut lines = vec![child.name.clone(), folder_share(lang, child.size, pct)];
+    lines.push(lang.format("map.ofTotal", &[("percent", &lang.decimal(of_total))]));
+    if child.is_dir() {
+        lines.push(format!(
+            "{}  ·  {}",
+            lang.plural("dashboard.files", child.file_count()),
+            lang.plural("dashboard.folders", child.dir_count().saturating_sub(1))
+        ));
+    }
+    lines.push(path.display().to_string());
+    lines.join("\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tile(
     ctx: &mut MapCtx,
@@ -321,7 +361,8 @@ pub fn draw_tile(
         0.0
     };
     let id = Id::new(("tile", &path));
-    let is_selected = ctx.active_selection == Some(path.as_slice());
+    let is_multi = ctx.opts.multi.contains(&path);
+    let is_selected = ctx.active_selection == Some(path.as_slice()) || is_multi;
     let mut color = child.cat.color();
     if depth > 0 {
         color = color.gamma_multiply((1.0 - 0.07 * depth as f32).max(0.62));
@@ -363,17 +404,15 @@ pub fn draw_tile(
         if resp.hovered() {
             *ctx.hover = Some(info_for(ctx.root_path, ctx.root, pct, &path));
             resp.clone().on_hover_cursor(CursorIcon::PointingHand);
-            resp.clone().on_hover_text(format!(
-                "{}\n{}\n{}",
-                child.name,
-                folder_share(lang, child.size, pct),
-                full_path.display()
-            ));
+            resp.clone()
+                .on_hover_text(tile_tooltip(lang, child, pct, ctx.root.size, &full_path));
         }
-        if resp.clicked() || resp.secondary_clicked() {
+        if multi_click(&resp) {
+            *ctx.toggle = Some(path.clone());
+        } else if resp.clicked() || resp.secondary_clicked() {
             *ctx.selected = Some(info_for(ctx.root_path, ctx.root, pct, &path));
         }
-        if resp.clicked() {
+        if resp.clicked() && !multi_click(&resp) {
             *ctx.action = Some(Action::Navigate(path.clone()));
         }
         item_context_menu(
@@ -423,20 +462,21 @@ pub fn draw_tile(
         if resp.hovered() {
             *ctx.hover = Some(info_for(ctx.root_path, ctx.root, pct, &path));
             resp.clone().on_hover_cursor(CursorIcon::PointingHand);
-            resp.clone().on_hover_text(format!(
-                "{}\n{}\n{}",
-                child.name,
-                folder_share(lang, child.size, pct),
-                full_path.display()
-            ));
+            resp.clone()
+                .on_hover_text(tile_tooltip(lang, child, pct, ctx.root.size, &full_path));
         }
-        if resp.clicked() || resp.secondary_clicked() {
+        let toggled = multi_click(&resp);
+        if toggled {
+            *ctx.toggle = Some(path.clone());
+        } else if resp.clicked() || resp.secondary_clicked() {
             *ctx.selected = Some(info_for(ctx.root_path, ctx.root, pct, &path));
         }
-        if resp.clicked() && child.is_dir() {
-            *ctx.action = Some(Action::Navigate(path.clone()));
-        } else if !child.is_dir() && should_open_file(&resp, is_selected) {
-            *ctx.action = Some(Action::OpenFile(full_path));
+        if !toggled {
+            if resp.clicked() && child.is_dir() {
+                *ctx.action = Some(Action::Navigate(path.clone()));
+            } else if !child.is_dir() && should_open_file(&resp, is_selected) {
+                *ctx.action = Some(Action::OpenFile(full_path));
+            }
         }
         item_context_menu(
             lang,
@@ -541,6 +581,7 @@ pub fn draw_list(
     sort_col: &mut SortColumn,
     sort_order: &mut SortOrder,
     selected: Option<&[usize]>,
+    opts: ViewOpts,
     out: &mut FrameOutput,
 ) {
     let lang = language(ui.ctx());
@@ -631,7 +672,7 @@ pub fn draw_list(
         .children()
         .iter()
         .enumerate()
-        .filter(|(_, c)| query.is_empty() || c.name.to_lowercase().contains(&query))
+        .filter(|(_, c)| is_visible(&c.name, &query, opts.show_hidden))
         .collect();
 
     if items.is_empty() {
@@ -698,7 +739,7 @@ pub fn draw_list(
                 let p = ui.painter();
                 let mut v = base.to_vec();
                 v.push(orig_idx);
-                let is_selected = selected == Some(v.as_slice());
+                let is_selected = selected == Some(v.as_slice()) || opts.multi.contains(&v);
                 if resp.hovered() || resp.has_focus() || is_selected {
                     p.rect_filled(r, 5.0, HOVER_ROW);
                 } else if (first_row + offset) % 2 == 0 {
@@ -771,13 +812,18 @@ pub fn draw_list(
                         .on_hover_text(&child.name);
                     out.hover = Some(info_for(root_path, root, pct as f32, &v));
                 }
-                if resp.clicked() || resp.secondary_clicked() {
+                let toggled = multi_click(&resp);
+                if toggled {
+                    out.toggle = Some(v.clone());
+                } else if resp.clicked() || resp.secondary_clicked() {
                     out.selected = Some(info_for(root_path, root, pct as f32, &v));
                 }
-                if resp.clicked() && child.is_dir() {
-                    out.action = Some(Action::Navigate(v.clone()));
-                } else if !child.is_dir() && should_open_file(&resp, is_selected) {
-                    out.action = Some(Action::OpenFile(path_at(root_path, root, &v)));
+                if !toggled {
+                    if resp.clicked() && child.is_dir() {
+                        out.action = Some(Action::Navigate(v.clone()));
+                    } else if !child.is_dir() && should_open_file(&resp, is_selected) {
+                        out.action = Some(Action::OpenFile(path_at(root_path, root, &v)));
+                    }
                 }
                 item_context_menu(
                     lang,
@@ -1007,7 +1053,7 @@ pub fn draw_details(
                         TEXT
                     }))
                     .fill(PANEL)
-                    .min_size(Vec2::new(0.0, 28.0)),
+                    .min_size(Vec2::new(0.0, CONTROL_H)),
                 )
                 .clicked()
             {

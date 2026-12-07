@@ -140,6 +140,93 @@ pub fn copy_file_to_clipboard(path: &Path) -> bool {
     }
 }
 
+/// Spazio totale e libero (in byte) del volume che contiene `path`.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let output = Command::new("df")
+            .args(["-k", "-P"])
+            .arg(path)
+            .output()
+            .ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        let line = text.lines().nth(1)?;
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let total: u64 = fields.get(1)?.parse().ok()?;
+        let free: u64 = fields.get(3)?.parse().ok()?;
+        (total > 0).then_some((total.saturating_mul(1024), free.saturating_mul(1024)))
+    }
+    #[cfg(windows)]
+    {
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "param($p) $d=(Get-Item -LiteralPath $p).PSDrive; \"$($d.Used + $d.Free) $($d.Free)\"",
+                "-p",
+            ])
+            .arg(path)
+            .output()
+            .ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        let mut parts = text.split_whitespace();
+        let total: u64 = parts.next()?.parse().ok()?;
+        let free: u64 = parts.next()?.parse().ok()?;
+        (total > 0).then_some((total, free))
+    }
+}
+
+/// Cartelle di sistema o personali la cui eliminazione può danneggiare il sistema.
+pub fn is_protected_path(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if home.is_some_and(|home| path == Path::new(&home)) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        const SYSTEM: [&str; 18] = [
+            "/System",
+            "/Library",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/var",
+            "/opt",
+            "/Applications",
+            "/Users",
+            "/private",
+            "/boot",
+            "/lib",
+            "/lib64",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/home",
+        ];
+        SYSTEM.iter().any(|dir| path == Path::new(dir))
+    }
+    #[cfg(windows)]
+    {
+        let lower = path.to_string_lossy().to_lowercase();
+        let depth = path.components().count();
+        depth <= 2
+            || lower.contains("\\windows") && depth <= 3
+            || lower.contains("\\program files") && depth <= 3
+    }
+}
+
+/// Apre le impostazioni di privacy di macOS (Accesso completo al disco).
+#[cfg(target_os = "macos")]
+pub fn open_privacy_settings() {
+    let _ = Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        .spawn();
+}
+
 /// Sposta il file o la cartella nel Cestino di sistema tramite API native (Cocoa, Win32 COM, FreeDesktop).
 pub fn delete_to_trash(path: &Path) -> bool {
     trash::delete(path).is_ok()
