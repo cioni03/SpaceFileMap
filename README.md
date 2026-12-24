@@ -28,7 +28,7 @@ Each color is a type of content: images in green, videos in purple, audio in amb
 
 Prefer numbers? Switch to the **List** view: every row has a **bar proportional to its size** — the biggest items jump out without reading a single digit.
 - **Sort by any column**: Click on Name, Extension, Files, Size, or % to sort in ascending or descending order.
-- **Instant Search / Filter**: Type in the search box to filter files and folders by name in real time, across both the Map and List views.
+- **Instant Search / Filter**: Type in the search box to find files and folders by name in the open folder and its subfolders, in both the Map and List views. A matching folder stands for everything inside it.
 
 ## 🖱️ Everything one click away
 
@@ -51,7 +51,7 @@ Prefer numbers? Switch to the **List** view: every row has a **bar proportional 
 
 ## Settings
 
-SpaceFileMap starts in your system language if supported, or in English otherwise. Choose Italian, English, French, Spanish, or German in **Settings → Language**. Changes apply immediately and are remembered on this computer. Settings also contains the context-menu integration and a link to the GitHub project.
+SpaceFileMap starts in your system language if supported, or in English otherwise. Choose Italian, English, French, Spanish, or German in **Settings → Language**. Changes apply immediately and are remembered on this computer. Settings also contains the context-menu integration (its label uses the language active when you add it; on Linux it is always in Italian) and a link to the GitHub project.
 
 ## Download
 
@@ -71,10 +71,12 @@ The footer shows the **installed** version. At startup, a background check looks
 
 ## ℹ️ Good to know
 
-- The reported space is the sum of the files' logical sizes (APFS clones, compression and sparse files may differ from what Finder reports as "used")
-- Symbolic links are never followed: no double counting
+- By default the reported space is the sum of the files' logical sizes. On macOS and Linux, **Show space used on disk** in the ⋯ menu switches to the space files actually take up, which matters for compressed files, sparse files and files stored only in iCloud. APFS clones are still counted in full
+- Symbolic links are never followed, and on macOS and Linux a file with several hard links counts once, under the first name found: no double counting
+- Scanning the whole disk reads the macOS data volume once and leaves out the Linux virtual file systems (`/proc`, `/sys`, `/dev`)
+- On macOS, items moved to the Trash may not offer **Put Back** in Finder; drag them out of the Trash to restore them
 - On macOS, the Desktop, Documents and Downloads shortcuts start scanning immediately. macOS may ask for permission. If access is denied, select the folder with **Sfoglia…** or check **System Settings → Privacy & Security → Files and Folders** for SpaceFileMap.
-- Broad scans on macOS skip Desktop, Documents and Downloads inside your Home folder to avoid unsolicited permission prompts. Select one of those folders directly to scan it. If items are skipped or unreadable, the footer marks the results as partial.
+- Broad scans on macOS skip Desktop, Documents and Downloads inside your Home folder to avoid unsolicited permission prompts. Select one of those folders directly to scan it, or turn on **Include Desktop, Documents, and Downloads** in Settings. If items are skipped or unreadable, the footer marks the results as partial.
 - Install `SpaceFileMap.app` in Applications and open it from Finder. The ad hoc signed package may ask for permission again after an update; a stable Developer ID signature lets macOS recognize later builds. If you already enabled the Finder service with an older version, remove it and re-enable it from the installed app.
 
 ---

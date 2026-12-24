@@ -107,8 +107,10 @@ mod tests {
         write_csv(&mut out, Path::new("/r"), &sample()).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("path,type,category,bytes,files\n"));
-        assert!(text.contains("\"'/r/=cmd.txt\"") || text.contains("\"/r/=cmd.txt\""));
-        assert!(text.contains("\"/r/a \"\"quoted\"\".png\",file,image,10,1"));
+        // Il separatore dipende dal sistema.
+        let quoted = Path::new("/r").join("a \"\"quoted\"\".png");
+        assert!(text.contains(&format!("\"{}\",file,image,10,1", quoted.display())));
+        assert_eq!(csv_field("=cmd"), "\"'=cmd\"");
     }
 
     #[test]

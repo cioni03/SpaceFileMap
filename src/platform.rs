@@ -1,11 +1,72 @@
 use crate::i18n::Text;
-use std::{path::Path, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 pub const HOME_SHORTCUTS: [(&str, &str); 3] = [
     ("folders.desktop", "Desktop"),
     ("folders.documents", "Documents"),
     ("folders.downloads", "Downloads"),
 ];
+
+/// Toglie il prefisso `\\?\` che `canonicalize` aggiunge su Windows: Explorer e gli
+/// altri programmi non lo accettano, e i confronti con altri percorsi fallirebbero.
+#[cfg(any(windows, test))]
+fn strip_verbatim(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => path.to_owned(),
+    }
+}
+
+/// Percorso assoluto senza link simbolici, nella forma accettata dal sistema.
+pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        return Ok(PathBuf::from(strip_verbatim(text)));
+    }
+    Ok(path)
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Esegue uno script fisso: il percorso arriva da una variabile d'ambiente, mai
+/// dal testo del comando, perché PowerShell interpreterebbe un nome come codice.
+#[cfg(windows)]
+fn powershell(script: &str, path: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = Command::new("powershell");
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("SPACEFILEMAP_PATH", path)
+        .creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Codifica un percorso come URI `file://` (spazi, `%`, `#`, a capo…).
+#[cfg(any(all(unix, not(target_os = "macos")), all(unix, test)))]
+fn file_uri(path: &Path) -> String {
+    use std::{fmt::Write, os::unix::ffi::OsStrExt};
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri
+}
 
 /// Apre il file o la cartella con l'applicazione predefinita di sistema in background.
 pub fn open_file(path: &Path) -> std::io::Result<()> {
@@ -38,7 +99,11 @@ pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut c = Command::new("explorer");
-        c.arg(format!("/select,{}", path.display()));
+        // Explorer interpreta la riga di comando da sé: le virgolette vanno solo sul percorso.
+        std::os::windows::process::CommandExt::raw_arg(
+            &mut c,
+            format!("/select,\"{}\"", path.display()),
+        );
         c
     };
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -78,25 +143,19 @@ pub fn copy_file_to_clipboard(path: &Path) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        // Usa -LiteralPath per evitare problemi con parentesi quadre e caratteri speciali.
-        Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "param($p) Set-Clipboard -LiteralPath $p",
-                "-p",
-            ])
-            .arg(path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        powershell(
+            "Set-Clipboard -LiteralPath $env:SPACEFILEMAP_PATH -ErrorAction Stop",
+            path,
+        )
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         use std::io::Write;
         use std::process::Stdio;
-        let display = path.display().to_string();
-        let uri = format!("file://{display}\n");
+        let uri = format!("{}\n", file_uri(path));
 
         // Prova prima con wl-copy (Wayland predefinito sui Linux moderni)
         let wl_ok = match Command::new("wl-copy")
@@ -158,14 +217,10 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     }
     #[cfg(windows)]
     {
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "param($p) $d=(Get-Item -LiteralPath $p).PSDrive; \"$($d.Used + $d.Free) $($d.Free)\"",
-                "-p",
-            ])
-            .arg(path)
+        let output = powershell(
+            "$d=(Get-Item -LiteralPath $env:SPACEFILEMAP_PATH -Force).PSDrive; \"$($d.Used + $d.Free) $($d.Free)\"",
+            path,
+        )
             .output()
             .ok()?;
         let text = String::from_utf8(output.stdout).ok()?;
@@ -181,8 +236,7 @@ pub fn is_protected_path(path: &Path) -> bool {
     if path.parent().is_none() {
         return true;
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    if home.is_some_and(|home| path == Path::new(&home)) {
+    if home_dir().is_some_and(|home| path == home) {
         return true;
     }
     #[cfg(unix)]
@@ -228,13 +282,25 @@ pub fn open_privacy_settings() {
 }
 
 /// Sposta il file o la cartella nel Cestino di sistema tramite API native (Cocoa, Win32 COM, FreeDesktop).
-pub fn delete_to_trash(path: &Path) -> bool {
-    trash::delete(path).is_ok()
+pub fn delete_to_trash(path: &Path) -> Result<(), String> {
+    #[allow(unused_mut)]
+    let mut context = trash::TrashContext::new();
+    // Il metodo predefinito comanda Finder e fallisce senza il permesso Automazione.
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        context.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    context.delete(path).map_err(|error| match error {
+        trash::Error::Unknown { description } => description,
+        error => error.to_string(),
+    })
 }
 
 // --------------------------------------------- integrazione menu contestuale ---
 
 // Keep the existing OS registration name so previously installed entries are still found.
+#[cfg_attr(windows, allow(dead_code))]
 pub const SERVICE_NAME: &str = "Apri cartella con SpaceFileMap";
 
 #[cfg(target_os = "macos")]
@@ -285,7 +351,7 @@ fn finder_service_script(exe: &Path) -> Result<String, Text> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn install_context_menu() -> Result<(), Text> {
+pub fn install_context_menu(label: &str) -> Result<(), Text> {
     let Some(root) = service_root() else {
         return Err("integration.noHome".into());
     };
@@ -296,7 +362,8 @@ pub fn install_context_menu() -> Result<(), Text> {
         .map_err(|e| Text::value("integration.serviceDirError", "error", e))?;
 
     let info = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>NSServices</key>\n<array><dict>\n<key>NSMenuItem</key><dict><key>default</key><string>{SERVICE_NAME}</string></dict>\n<key>NSMessage</key><string>runWorkflowAsService</string>\n<key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>\n<key>NSSendFileTypes</key><array><string>public.folder</string></array>\n</dict></array>\n</dict>\n</plist>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>NSServices</key>\n<array><dict>\n<key>NSMenuItem</key><dict><key>default</key><string>{}</string></dict>\n<key>NSMessage</key><string>runWorkflowAsService</string>\n<key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>\n<key>NSSendFileTypes</key><array><string>public.folder</string></array>\n</dict></array>\n</dict>\n</plist>\n",
+        xml_escape(label)
     );
 
     let script = finder_service_script(&exe)?;
@@ -339,7 +406,7 @@ pub fn context_menu_installed() -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub fn install_context_menu() -> Result<(), Text> {
+pub fn install_context_menu(label: &str) -> Result<(), Text> {
     let exe = std::env::current_exe()
         .map_err(|e| Text::value("integration.appPathError", "error", e))?
         .display()
@@ -350,7 +417,7 @@ pub fn install_context_menu() -> Result<(), Text> {
             r"HKCU\Software\Classes\Directory\shell\SpaceFileMap",
             "/ve",
             "/d",
-            SERVICE_NAME,
+            label,
             "/f",
         ])
         .status()
@@ -387,6 +454,15 @@ pub fn uninstall_context_menu() -> Result<(), Text> {
     Ok(())
 }
 
+/// Script per Nautilus in sintassi POSIX: `sh` può essere `dash`, senza `<<<`.
+#[cfg(any(all(unix, not(target_os = "macos")), all(unix, test)))]
+fn nautilus_script(exe: &str) -> String {
+    let exe = exe.replace('\'', "'\\''");
+    format!(
+        "#!/bin/sh\nfolder=$(printf '%s\\n' \"$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\" | head -n 1)\nexec '{exe}' \"$folder\"\n"
+    )
+}
+
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn nautilus_script_path() -> Option<std::path::PathBuf> {
     std::env::var("HOME").ok().map(|home| {
@@ -402,26 +478,26 @@ pub fn context_menu_installed() -> bool {
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-pub fn install_context_menu() -> Result<(), Text> {
+pub fn install_context_menu(_label: &str) -> Result<(), Text> {
     use std::os::unix::fs::PermissionsExt;
     let Some(script) = nautilus_script_path() else {
         return Err("integration.noHome".into());
     };
-    let exe = std::env::current_exe()
-        .map_err(|e| Text::value("integration.appPathError", "error", e))?
-        .display()
-        .to_string();
+    // In un AppImage l'eseguibile sta in un mount temporaneo: serve il file originale.
+    let exe = match std::env::var_os("APPIMAGE").filter(|_| std::env::var_os("APPDIR").is_some()) {
+        Some(image) => PathBuf::from(image),
+        None => std::env::current_exe()
+            .map_err(|e| Text::value("integration.appPathError", "error", e))?,
+    };
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| Text::from("integration.invalidPath"))?;
     if let Some(parent) = script.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| Text::value("integration.scriptDirError", "error", e))?;
     }
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nexec \"{exe}\" \"$(head -n1 <<< \"$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\")\"\n"
-        ),
-    )
-    .map_err(|e| Text::value("integration.scriptError", "error", e))?;
+    std::fs::write(&script, nautilus_script(exe))
+        .map_err(|e| Text::value("integration.scriptError", "error", e))?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| Text::value("integration.permissionsError", "error", e))?;
     Ok(())
@@ -457,12 +533,59 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_prefix_is_removed_only_from_ordinary_paths() {
+        for (input, expected) in [
+            (r"\\?\C:\Users\me", r"C:\Users\me"),
+            (r"\\?\UNC\host\share\dir", r"\\host\share\dir"),
+            (r"\\?\Volume{1}\dir", r"\\?\Volume{1}\dir"),
+            (r"C:\dir", r"C:\dir"),
+        ] {
+            assert_eq!(strip_verbatim(input), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_uris_escape_reserved_characters() {
+        assert_eq!(
+            file_uri(Path::new("/a b/50%#\n.txt")),
+            "file:///a%20b/50%25%23%0A.txt"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nautilus_script_runs_in_a_posix_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("it's $HOME app");
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s' \"$1\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.path().join("script");
+        std::fs::write(&script, nautilus_script(exe.to_str().unwrap())).unwrap();
+        let shell = if Path::new("/bin/dash").exists() {
+            "/bin/dash"
+        } else {
+            "/bin/sh"
+        };
+        let output = Command::new(shell)
+            .arg(&script)
+            .env(
+                "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS",
+                "/tmp/first dir\n/tmp/second\n",
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"/tmp/first dir");
+    }
+
+    #[test]
     fn test_delete_to_trash() {
         let temp_file = std::env::temp_dir().join("spacefilemap_test_trash_file.tmp");
         std::fs::write(&temp_file, b"test trash content").unwrap();
         assert!(temp_file.exists());
-        let res = delete_to_trash(&temp_file);
-        assert!(res);
+        delete_to_trash(&temp_file).unwrap();
         assert!(!temp_file.exists());
     }
 }

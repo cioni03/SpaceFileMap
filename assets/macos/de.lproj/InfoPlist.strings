@@ -1,0 +1,3 @@
+"NSDesktopFolderUsageDescription" = "SpaceFileMap liest den Schreibtisch, um den von Dateien belegten Platz zu berechnen.";
+"NSDocumentsFolderUsageDescription" = "SpaceFileMap liest Dokumente, um den von Dateien belegten Platz zu berechnen.";
+"NSDownloadsFolderUsageDescription" = "SpaceFileMap liest Downloads, um den von Dateien belegten Platz zu berechnen.";

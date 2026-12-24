@@ -41,7 +41,7 @@ fn main() -> eframe::Result {
     let settings = settings::Settings::load();
     let lang = settings.language;
     if arg.as_deref() == Some("--install-menu") {
-        match install_context_menu() {
+        match install_context_menu(lang.t("integration.menuLabel")) {
             Ok(()) => println!("{}", lang.t("settings.menuAdded")),
             Err(e) => println!("{}: {}", lang.t("common.error"), e.render(lang)),
         }

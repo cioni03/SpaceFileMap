@@ -89,6 +89,8 @@ jobs:
           python .github/scripts/release-version.py "$VERSION"
           cargo metadata --locked --no-deps --format-version 1 > /dev/null
           mkdir -p dist
+      - name: Run tests
+        run: cargo test --locked
       - name: Build executable
         if: runner.os == 'macOS'
         run: |
@@ -115,11 +117,13 @@ jobs:
           mkdir -p dist/staging/SpaceFileMap.app/Contents/MacOS dist/staging/SpaceFileMap.app/Contents/Resources
           cp target/release/spacefilemap dist/staging/SpaceFileMap.app/Contents/MacOS/SpaceFileMap
           cp assets/SpaceFileMap.icns dist/staging/SpaceFileMap.app/Contents/Resources/SpaceFileMap.icns
+          cp -R assets/macos/*.lproj dist/staging/SpaceFileMap.app/Contents/Resources/
           cat > dist/staging/SpaceFileMap.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
             <key>CFBundleExecutable</key><string>SpaceFileMap</string>
             <key>CFBundleIdentifier</key><string>io.github.spacefilemap</string>
             <key>CFBundleName</key><string>SpaceFileMap</string>
@@ -127,14 +131,14 @@ jobs:
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>${VERSION}</string>
             <key>CFBundleVersion</key><string>${VERSION}</string>
-            <key>NSDesktopFolderUsageDescription</key><string>SpaceFileMap legge la Scrivania per calcolare lo spazio occupato dai file.</string>
-            <key>NSDocumentsFolderUsageDescription</key><string>SpaceFileMap legge Documenti per calcolare lo spazio occupato dai file.</string>
-            <key>NSDownloadsFolderUsageDescription</key><string>SpaceFileMap legge Download per calcolare lo spazio occupato dai file.</string>
+            <key>NSDesktopFolderUsageDescription</key><string>SpaceFileMap reads the Desktop to calculate the space used by files.</string>
+            <key>NSDocumentsFolderUsageDescription</key><string>SpaceFileMap reads Documents to calculate the space used by files.</string>
+            <key>NSDownloadsFolderUsageDescription</key><string>SpaceFileMap reads Downloads to calculate the space used by files.</string>
           </dict>
           </plist>
           EOF
           APP=dist/staging/SpaceFileMap.app
-          plutil -lint "$APP/Contents/Info.plist"
+          plutil -lint "$APP/Contents/Info.plist" "$APP"/Contents/Resources/*.lproj/InfoPlist.strings
           if [[ -n "$MACOS_CERTIFICATE_P12_BASE64" && -n "$MACOS_CERTIFICATE_PASSWORD" ]]; then
             SIGNING_DIR="$(mktemp -d "$RUNNER_TEMP/spacefilemap-signing.XXXXXX")"
             KEYCHAIN="$SIGNING_DIR/signing.keychain-db"

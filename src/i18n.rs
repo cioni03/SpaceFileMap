@@ -184,14 +184,22 @@ pub struct Text {
     key: &'static str,
     value: Option<(&'static str, String)>,
     count: Option<u64>,
+    detail: Option<String>,
 }
 
 impl Text {
+    /// Aggiunge sotto al messaggio un dettaglio tecnico, come l'errore di sistema.
+    pub fn with_detail(mut self, detail: Option<String>) -> Self {
+        self.detail = detail;
+        self
+    }
+
     pub fn value(key: &'static str, arg: &'static str, value: impl ToString) -> Self {
         Self {
             key,
             value: Some((arg, value.to_string())),
             count: None,
+            detail: None,
         }
     }
 
@@ -200,17 +208,23 @@ impl Text {
             key,
             value: None,
             count: Some(count),
+            detail: None,
         }
     }
 
     pub fn render(&self, lang: Language) -> String {
-        if let Some((arg, value)) = &self.value {
+        let mut text = if let Some((arg, value)) = &self.value {
             lang.format(self.key, &[(arg, value)])
         } else if let Some(count) = self.count {
             lang.plural(self.key, count)
         } else {
             lang.t(self.key).into()
+        };
+        if let Some(detail) = &self.detail {
+            text.push('\n');
+            text.push_str(detail);
         }
+        text
     }
 }
 
@@ -220,6 +234,7 @@ impl From<&'static str> for Text {
             key,
             value: None,
             count: None,
+            detail: None,
         }
     }
 }

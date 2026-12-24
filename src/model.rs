@@ -80,9 +80,33 @@ pub fn cat_of(path: &Path) -> Cat {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub by_cat: [u64; 8],
+    /// Come `by_cat`, ma nell'altra misura (vedi `Node::alt_size`).
+    pub alt_by_cat: [u64; 8],
     pub files: u64,
     pub dirs: u64,
     pub skipped: u64,
+}
+
+impl Stats {
+    pub fn add(&mut self, other: &Stats) {
+        self.files = self.files.saturating_add(other.files);
+        self.dirs = self.dirs.saturating_add(other.dirs);
+        self.skipped = self.skipped.saturating_add(other.skipped);
+        for c in 0..8 {
+            self.by_cat[c] = self.by_cat[c].saturating_add(other.by_cat[c]);
+            self.alt_by_cat[c] = self.alt_by_cat[c].saturating_add(other.alt_by_cat[c]);
+        }
+    }
+
+    pub fn subtract(&mut self, other: &Stats) {
+        self.files = self.files.saturating_sub(other.files);
+        self.dirs = self.dirs.saturating_sub(other.dirs);
+        self.skipped = self.skipped.saturating_sub(other.skipped);
+        for c in 0..8 {
+            self.by_cat[c] = self.by_cat[c].saturating_sub(other.by_cat[c]);
+            self.alt_by_cat[c] = self.alt_by_cat[c].saturating_sub(other.alt_by_cat[c]);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -97,16 +121,25 @@ pub enum NodeKind {
 #[derive(Debug, Clone)]
 pub struct Node {
     pub name: String,
+    /// Dimensione mostrata: logica oppure su disco, secondo la misura scelta.
     pub size: u64,
+    /// L'altra misura, scambiata con `size` da `swap_measure`.
+    pub alt_size: u64,
     pub cat: Cat,
     pub kind: NodeKind,
 }
 
 impl Node {
+    #[cfg(test)]
     pub fn new_file(name: String, size: u64, cat: Cat) -> Self {
+        Self::new_measured_file(name, size, size, cat)
+    }
+
+    pub fn new_measured_file(name: String, size: u64, alt_size: u64, cat: Cat) -> Self {
         Self {
             name,
             size,
+            alt_size,
             cat,
             kind: NodeKind::File,
         }
@@ -116,6 +149,7 @@ impl Node {
         Self {
             name,
             size,
+            alt_size: children.iter().map(|child| child.alt_size).sum(),
             cat: Cat::Folder,
             kind: NodeKind::Dir {
                 children,
@@ -137,12 +171,16 @@ impl Node {
         }
     }
 
-    #[inline]
-    #[allow(dead_code)]
-    pub fn children_mut(&mut self) -> &mut [Node] {
-        match &mut self.kind {
-            NodeKind::Dir { children, .. } => children,
-            NodeKind::File => &mut [],
+    /// Passa dalla dimensione logica a quella su disco, o viceversa, e riordina i figli.
+    pub fn swap_measure(&mut self) {
+        std::mem::swap(&mut self.size, &mut self.alt_size);
+        if let NodeKind::Dir { children, stats } = &mut self.kind {
+            let stats = &mut **stats;
+            std::mem::swap(&mut stats.by_cat, &mut stats.alt_by_cat);
+            for child in children.iter_mut() {
+                child.swap_measure();
+            }
+            children.sort_by_key(|child| std::cmp::Reverse(child.size));
         }
     }
 
@@ -153,6 +191,7 @@ impl Node {
             NodeKind::File => {
                 let mut s = Stats::default();
                 s.by_cat[self.cat as usize] = self.size;
+                s.alt_by_cat[self.cat as usize] = self.alt_size;
                 s.files = 1;
                 s
             }
@@ -283,61 +322,134 @@ pub fn path_at(root_path: &Path, root: &Node, idx: &[usize]) -> PathBuf {
     p
 }
 
-pub fn subtract_stats(stats: &mut Stats, other: &Stats) {
-    stats.files = stats.files.saturating_sub(other.files);
-    stats.dirs = stats.dirs.saturating_sub(other.dirs);
-    stats.skipped = stats.skipped.saturating_sub(other.skipped);
-    for c in 0..8 {
-        stats.by_cat[c] = stats.by_cat[c].saturating_sub(other.by_cat[c]);
+/// Nomi lungo un percorso di indici: restano validi quando i figli cambiano ordine.
+pub fn names_at(root: &Node, idx: &[usize]) -> Vec<String> {
+    let mut names = Vec::with_capacity(idx.len());
+    let mut cur = root;
+    for &i in idx {
+        let Some(child) = cur.children().get(i) else {
+            break;
+        };
+        names.push(child.name.clone());
+        cur = child;
+    }
+    names
+}
+
+/// Indici corrispondenti ai nomi, fino all'ultimo elemento ancora esistente.
+pub fn resolve_names(root: &Node, names: &[String]) -> Vec<usize> {
+    let mut idx = Vec::with_capacity(names.len());
+    let mut cur = root;
+    for name in names {
+        let Some(i) = cur.children().iter().position(|c| c.name == *name) else {
+            break;
+        };
+        idx.push(i);
+        cur = &cur.children()[i];
+    }
+    idx
+}
+
+/// Elementi da mostrare nella cartella `base`. Senza ricerca sono i figli diretti;
+/// altrimenti ogni discendente corrispondente, dal più grande. Una cartella che
+/// corrisponde rappresenta anche il suo contenuto, così nulla è contato due volte.
+pub fn visible_items(
+    root: &Node,
+    base: &[usize],
+    query_lower: &str,
+    show_hidden: bool,
+) -> Vec<Vec<usize>> {
+    fn collect<'a>(
+        node: &'a Node,
+        path: &mut Vec<usize>,
+        query: &str,
+        show_hidden: bool,
+        out: &mut Vec<(&'a Node, Vec<usize>)>,
+    ) {
+        for (i, child) in node.children().iter().enumerate() {
+            if !show_hidden && is_hidden(&child.name) {
+                continue;
+            }
+            path.push(i);
+            if is_visible(&child.name, query, show_hidden) {
+                out.push((child, path.clone()));
+            } else {
+                collect(child, path, query, show_hidden, out);
+            }
+            path.pop();
+        }
+    }
+    let mut out = Vec::new();
+    let mut path = base.to_vec();
+    collect(
+        node_at(root, base),
+        &mut path,
+        query_lower,
+        show_hidden,
+        &mut out,
+    );
+    if !query_lower.is_empty() {
+        out.sort_by_key(|(node, _)| std::cmp::Reverse(node.size));
+    }
+    out.into_iter().map(|(_, path)| path).collect()
+}
+
+#[derive(Default)]
+struct Removed {
+    size: u64,
+    alt_size: u64,
+    stats: Stats,
+}
+
+impl Removed {
+    fn add(&mut self, other: &Removed) {
+        self.size += other.size;
+        self.alt_size += other.alt_size;
+        self.stats.add(&other.stats);
     }
 }
 
-/// Rimuove il nodo indicato dall'albero aggiornando dimensioni e statistiche
-/// di tutti gli antenati, cosi' la mappa resta coerente senza riscansionare.
-pub fn remove_child(root: &mut Node, idx: &[usize]) {
-    if idx.is_empty() {
-        return;
-    }
-    let last = *idx.last().unwrap();
-    let (size, stats) = {
-        let mut cur = &*root;
-        for &i in &idx[..idx.len() - 1] {
-            let Some(n) = cur.children().get(i) else {
-                return;
+/// Rimuove i nodi indicati aggiornando dimensioni, statistiche e ordinamento di
+/// tutti gli antenati, cosi' la mappa resta coerente senza riscansionare.
+/// Gli indici salvati in precedenza non sono più validi.
+pub fn remove_nodes(root: &mut Node, mut paths: Vec<Vec<usize>>) {
+    fn remove(node: &mut Node, depth: usize, paths: &[Vec<usize>]) -> Removed {
+        let mut total = Removed::default();
+        let NodeKind::Dir { children, stats } = &mut node.kind else {
+            return total;
+        };
+        let mut gone = std::collections::HashSet::new();
+        for group in paths.chunk_by(|a, b| a[depth] == b[depth]) {
+            let index = group[0][depth];
+            let Some(child) = children.get_mut(index) else {
+                continue;
             };
-            cur = n;
+            // Con i percorsi ordinati, quello più corto del gruppo è il primo.
+            if group[0].len() == depth + 1 {
+                gone.insert(index);
+                total.add(&Removed {
+                    size: child.size,
+                    alt_size: child.alt_size,
+                    stats: child.stats(),
+                });
+            } else {
+                total.add(&remove(child, depth + 1, group));
+            }
         }
-        let Some(child) = cur.children().get(last) else {
-            return;
-        };
-        (child.size, child.stats())
-    };
-
-    let mut cur = root;
-    for &i in &idx[..idx.len() - 1] {
-        cur.size = cur.size.saturating_sub(size);
-        if let NodeKind::Dir {
-            stats: dir_stats, ..
-        } = &mut cur.kind
-        {
-            subtract_stats(dir_stats, &stats);
-        }
-        cur = match &mut cur.kind {
-            NodeKind::Dir { children, .. } => &mut children[i],
-            NodeKind::File => return,
-        };
+        let mut index = 0;
+        children.retain(|_| {
+            index += 1;
+            !gone.contains(&(index - 1))
+        });
+        children.sort_by_key(|child| std::cmp::Reverse(child.size));
+        stats.subtract(&total.stats);
+        node.size = node.size.saturating_sub(total.size);
+        node.alt_size = node.alt_size.saturating_sub(total.alt_size);
+        total
     }
-    cur.size = cur.size.saturating_sub(size);
-    if let NodeKind::Dir {
-        children,
-        stats: dir_stats,
-    } = &mut cur.kind
-    {
-        subtract_stats(dir_stats, &stats);
-        if last < children.len() {
-            children.remove(last);
-        }
-    }
+    paths.retain(|path| !path.is_empty());
+    paths.sort_unstable();
+    remove(root, 0, &paths);
 }
 
 #[cfg(test)]
@@ -425,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_child_updates_ancestors() {
+    fn remove_nodes_updates_ancestors() {
         let big = Node::new_file("big.mp4".into(), 70, Cat::Video);
         let small = Node::new_file("small.bin".into(), 30, Cat::Other);
         let mut root = Node::new_dir(
@@ -439,12 +551,86 @@ mod tests {
                 ..Stats::default()
             },
         );
-        remove_child(&mut root, &[0]);
+        remove_nodes(&mut root, vec![vec![0]]);
         assert_eq!(root.size, 30);
         assert_eq!(root.file_count(), 1);
         assert_eq!(root.stats().by_cat[Cat::Video as usize], 0);
         assert_eq!(root.stats().by_cat[Cat::Other as usize], 30);
         assert_eq!(root.children().len(), 1);
         assert_eq!(root.children()[0].name, "small.bin");
+    }
+
+    fn dir(name: &str, children: Vec<Node>) -> Node {
+        let mut stats = Stats {
+            dirs: 1,
+            ..Stats::default()
+        };
+        children.iter().for_each(|child| stats.add(&child.stats()));
+        let size = children.iter().map(|child| child.size).sum();
+        Node::new_dir(name.into(), size, children, stats)
+    }
+
+    fn names(node: &Node) -> Vec<&str> {
+        node.children().iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn removal_keeps_every_level_sorted_and_handles_nested_paths() {
+        let file = |name: &str, size| Node::new_file(name.into(), size, Cat::Other);
+        let mut root = dir(
+            "root",
+            vec![
+                dir("big", vec![file("huge", 90), file("tiny", 1)]),
+                file("mid", 50),
+                file("small", 5),
+            ],
+        );
+        // Il secondo percorso è dentro un altro già rimosso solo nella seconda chiamata.
+        remove_nodes(&mut root, vec![vec![2], vec![0, 0]]);
+        assert_eq!(names(&root), ["mid", "big"]);
+        assert_eq!((root.size, root.alt_size, root.file_count()), (51, 51, 2));
+        remove_nodes(&mut root, vec![vec![1, 0], vec![1], vec![7]]);
+        assert_eq!(names(&root), ["mid"]);
+        assert_eq!((root.size, root.file_count(), root.dir_count()), (50, 1, 1));
+    }
+
+    #[test]
+    fn swapping_measure_reorders_and_is_reversible() {
+        let mut root = dir(
+            "root",
+            vec![
+                Node::new_measured_file("sparse".into(), 100, 1, Cat::Other),
+                Node::new_measured_file("dense".into(), 10, 12, Cat::Doc),
+            ],
+        );
+        root.swap_measure();
+        assert_eq!(names(&root), ["dense", "sparse"]);
+        assert_eq!(root.size, 13);
+        assert_eq!(root.stats().by_cat[Cat::Doc as usize], 12);
+        root.swap_measure();
+        assert_eq!(names(&root), ["sparse", "dense"]);
+        assert_eq!(root.size, 110);
+    }
+
+    #[test]
+    fn search_reaches_subfolders_without_double_counting() {
+        let file = |name: &str, size| Node::new_file(name.into(), size, Cat::Other);
+        let root = dir(
+            "root",
+            vec![
+                dir("logs", vec![file("a.log", 60)]),
+                dir("src", vec![dir("deep", vec![file("b.LOG", 40)])]),
+                dir(".cache", vec![file("c.log", 30)]),
+                file("z.txt", 1),
+            ],
+        );
+        assert_eq!(visible_items(&root, &[], "", true).len(), 4);
+        assert_eq!(visible_items(&root, &[], "", false).len(), 3);
+        assert_eq!(
+            visible_items(&root, &[], "log", false),
+            vec![vec![0], vec![1, 0, 0]]
+        );
+        assert_eq!(visible_items(&root, &[1], "log", true), vec![vec![1, 0, 0]]);
+        assert_eq!(visible_items(&root, &[], "log", true).len(), 3);
     }
 }

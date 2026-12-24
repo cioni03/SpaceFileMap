@@ -30,7 +30,7 @@ struct Automatic {
     restarting: bool,
 }
 
-fn background<T: Send + 'static>(
+pub(super) fn background<T: Send + 'static>(
     ctx: &egui::Context,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Receiver<T> {

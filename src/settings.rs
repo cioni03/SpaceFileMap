@@ -8,6 +8,12 @@ use std::{
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Settings {
     pub language: Language,
+    /// Mostra lo spazio occupato su disco invece della dimensione logica.
+    #[serde(default)]
+    pub disk_usage: bool,
+    /// macOS: include Scrivania, Documenti e Download nelle analisi più ampie.
+    #[serde(default)]
+    pub personal_folders: bool,
     #[serde(skip)]
     file: Option<PathBuf>,
 }
@@ -38,7 +44,7 @@ impl Settings {
             .and_then(Self::read)
             .unwrap_or_else(|| Self {
                 language: fallback(),
-                file: None,
+                ..Self::default()
             });
         settings.file = file;
         settings
@@ -82,6 +88,11 @@ mod tests {
                 language
             );
         }
+        // I file delle versioni precedenti non hanno le opzioni più recenti.
+        fs::write(&path, r#"{"language":"de"}"#).unwrap();
+        let old = Settings::load_from(Some(path.clone()), || Language::Fr);
+        assert_eq!(old.language, Language::De);
+        assert!(!old.disk_usage && !old.personal_folders);
         fs::write(&path, r#"{"language":"ja"}"#).unwrap();
         assert_eq!(
             Settings::load_from(Some(path), || Language::Fr).language,

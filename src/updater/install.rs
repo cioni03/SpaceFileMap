@@ -14,7 +14,7 @@ fn replace(
         if let Err(rollback) = fs::rename(&backup, target) {
             let kept = stage.keep().join("previous.AppImage");
             return Err(io::Error::other(format!(
-                "{error}; ripristino non riuscito: {rollback}. Copia precedente: {}",
+                "{error}; rollback failed: {rollback}. Previous copy: {}",
                 kept.display()
             )));
         }
@@ -39,7 +39,7 @@ mod linux {
         time::Duration,
     };
 
-    const INVALID_IMAGE: &str = "Il file non è un AppImage x86_64 di tipo 2";
+    const INVALID_IMAGE: &str = "The file is not an x86_64 type 2 AppImage";
 
     fn image_header(file: &mut File) -> io::Result<()> {
         let mut header = [0; 20];
@@ -87,7 +87,7 @@ mod linux {
             if !current.is_file()
                 || (current.dev(), current.ino()) != (original.dev(), original.ino())
             {
-                return Err(io::Error::other("L’AppImage in uso è cambiata"));
+                return Err(io::Error::other("The running AppImage has changed"));
             }
             Ok(current)
         }
@@ -117,25 +117,22 @@ mod linux {
                 .digest
                 .as_deref()
                 .and_then(parse_digest)
-                .ok_or("SHA-256 non disponibile")?;
+                .ok_or("SHA-256 not available")?;
             let metadata = target.check_identity()?;
-            let parent = target
-                .path
-                .parent()
-                .ok_or("Percorso dell’AppImage non valido")?;
+            let parent = target.path.parent().ok_or("Invalid AppImage path")?;
             let stage = tempfile::Builder::new()
                 .prefix(".spacefilemap-update-")
                 .tempdir_in(parent)?;
             let uid = stage.path().metadata()?.uid();
             if uid == 0 || metadata.uid() != uid || metadata.mode() & 0o200 == 0 {
-                return Err("L’AppImage deve appartenere all’utente ed essere scrivibile".into());
+                return Err("The AppImage must be owned by the user and writable".into());
             }
             // Fail while the UI is still open if the filesystem does not support backup links.
             let previous = stage.path().join("previous.AppImage");
             fs::hard_link(&target.path, &previous)?;
             let backup = fs::symlink_metadata(previous)?;
             if (backup.dev(), backup.ino()) != (metadata.dev(), metadata.ino()) {
-                return Err("L’AppImage in uso è cambiata".into());
+                return Err("The running AppImage has changed".into());
             }
 
             let agent = agent(Duration::from_secs(180));
@@ -144,18 +141,18 @@ mod linux {
                 let location = response
                     .headers()
                     .get("Location")
-                    .ok_or("Redirect senza destinazione")?
+                    .ok_or("Redirect without a destination")?
                     .to_str()?;
                 // GitHub's public release storage; don't follow arbitrary redirects.
                 if !location.starts_with("https://release-assets.githubusercontent.com/")
                     && !location.starts_with("https://objects.githubusercontent.com/")
                 {
-                    return Err("Destinazione di download inattesa".into());
+                    return Err("Unexpected download destination".into());
                 }
                 response = agent.get(location).call()?;
             }
             if response.status().as_u16() != 200 {
-                return Err("Risposta di download inattesa".into());
+                return Err("Unexpected download response".into());
             }
 
             let path = stage.path().join("next.AppImage");
@@ -191,7 +188,7 @@ mod linux {
         pub fn install(self, language: crate::i18n::Language) {
             let Self { target, stage } = self;
             // Serialize updates from copies of the app running from this inode.
-            let changed = || io::Error::other("Un altro aggiornamento è in corso");
+            let changed = || io::Error::other("Another update is in progress");
             let result = (|| {
                 target.original.try_lock().map_err(|_| changed())?;
                 target.check_identity()?;
@@ -201,7 +198,7 @@ mod linux {
                     for _ in 0..30 {
                         thread::sleep(Duration::from_millis(100));
                         if let Some(status) = child.try_wait()? {
-                            return Err(io::Error::other(format!("Avvio non riuscito: {status}")));
+                            return Err(io::Error::other(format!("Launch failed: {status}")));
                         }
                     }
                     Ok(())

@@ -13,7 +13,10 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, CursorIcon, FontId, Id, Label, Layout, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Default)]
 pub struct FrameOutput {
@@ -32,7 +35,7 @@ pub struct FrameOutput {
 #[derive(Clone, Copy)]
 pub struct ViewOpts<'a> {
     pub show_hidden: bool,
-    pub multi: &'a [Vec<usize>],
+    pub multi: &'a BTreeSet<Vec<usize>>,
 }
 
 /// Clic con Cmd (macOS) o Ctrl (Windows/Linux): gestisce la selezione multipla.
@@ -152,7 +155,8 @@ pub fn draw_map(
     root_path: &Path,
     root: &Node,
     base: &[usize],
-    search_query: &str,
+    items: &[Vec<usize>],
+    searching: bool,
     selected: Option<&[usize]>,
     opts: ViewOpts,
     out: &mut FrameOutput,
@@ -172,23 +176,21 @@ pub fn draw_map(
         StrokeKind::Inside,
     );
 
-    let query = search_query.trim().to_lowercase();
-    let filtered_items: Vec<(usize, u64)> = node
-        .children()
+    let filtered_items: Vec<(usize, u64)> = items
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.size > 0 && is_visible(&c.name, &query, opts.show_hidden))
-        .map(|(i, c)| (i, c.size))
+        .map(|(i, path)| (i, node_at(root, path).size))
+        .filter(|(_, size)| *size > 0)
         .collect();
 
     if filtered_items.is_empty() {
         ui.place(
             rect.shrink(6.0),
             Label::new(
-                RichText::new(lang.t(if query.is_empty() {
-                    "map.empty"
-                } else {
+                RichText::new(lang.t(if searching {
                     "map.noResults"
+                } else {
+                    "map.empty"
                 }))
                 .size(13.0)
                 .color(DIM),
@@ -200,7 +202,7 @@ pub fn draw_map(
     }
 
     // Clusterizzazione: se ci sono più di 45 elementi, aggrega i più piccoli
-    let (items, cluster_info) = if filtered_items.len() > 45 {
+    let (tiles, cluster_info) = if filtered_items.len() > 45 {
         let mut top: Vec<(usize, u64)> = filtered_items[..35].to_vec();
         let cluster_sum: u64 = filtered_items[35..].iter().map(|(_, s)| *s).sum();
         let cluster_count = filtered_items.len() - 35;
@@ -228,16 +230,16 @@ pub fn draw_map(
         opts,
     };
     let inner = rect.shrink(5.0);
-    for (child_idx, seg) in squarify(inner, &items) {
+    for (child_idx, seg) in squarify(inner, &tiles) {
         if child_idx == CLUSTER_INDEX {
             if let Some((count, total_sz)) = cluster_info {
                 out.show_list |=
                     draw_cluster_tile(&mut ctx, node, seg.shrink(0.8), count, total_sz);
             }
         } else {
-            let mut path = base.to_vec();
-            path.push(child_idx);
-            draw_tile(&mut ctx, node, child_idx, seg.shrink(0.8), path, 0);
+            let path = items[child_idx].clone();
+            let child = node_at(root, &path);
+            draw_tile(&mut ctx, node.size, child, seg.shrink(0.8), path, 0);
         }
     }
 }
@@ -344,8 +346,8 @@ fn tile_tooltip(lang: Language, child: &Node, pct: f32, total: u64, path: &Path)
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tile(
     ctx: &mut MapCtx,
-    parent: &Node,
-    child_idx: usize,
+    parent_size: u64,
+    child: &Node,
     tile: Rect,
     path: Vec<usize>,
     depth: u32,
@@ -354,9 +356,8 @@ pub fn draw_tile(
     if depth > 6 || tile.width() < 2.0 || tile.height() < 2.0 {
         return;
     }
-    let child = &parent.children()[child_idx];
-    let pct = if parent.size > 0 {
-        child.size as f32 * 100.0 / parent.size as f32
+    let pct = if parent_size > 0 {
+        child.size as f32 * 100.0 / parent_size as f32
     } else {
         0.0
     };
@@ -372,7 +373,7 @@ pub fn draw_tile(
         .children()
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.size > 0)
+        .filter(|(_, c)| c.size > 0 && is_visible(&c.name, "", ctx.opts.show_hidden))
         .map(|(i, c)| (i, c.size))
         .collect();
     let can_subdivide =
@@ -441,7 +442,8 @@ pub fn draw_tile(
         for (grand_idx, seg) in squarify(content, &kids) {
             let mut sub = path.clone();
             sub.push(grand_idx);
-            draw_tile(ctx, child, grand_idx, seg.shrink(0.7), sub, depth + 1);
+            let grandchild = &child.children()[grand_idx];
+            draw_tile(ctx, child.size, grandchild, seg.shrink(0.7), sub, depth + 1);
         }
     } else {
         let resp = ctx.ui.interact(tile, id, Sense::click());
@@ -571,17 +573,48 @@ fn sort_by_column(col: SortColumn, sort_col: &mut SortColumn, sort_order: &mut S
     *sort_col = col;
 }
 
+/// Posizioni in `items` nell'ordine scelto per l'elenco.
+pub fn sort_items(
+    root: &Node,
+    items: &[Vec<usize>],
+    sort_col: SortColumn,
+    sort_order: SortOrder,
+) -> Vec<usize> {
+    let nodes: Vec<&Node> = items.iter().map(|path| node_at(root, path)).collect();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    match sort_col {
+        SortColumn::Name => order.sort_by_cached_key(|&i| nodes[i].name.to_lowercase()),
+        SortColumn::Extension => order.sort_by_cached_key(|&i| {
+            let name = nodes[i].name.to_lowercase();
+            let extension = Path::new(&name)
+                .extension()
+                .map(|ext| ext.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (extension, name)
+        }),
+        SortColumn::FileCount => order.sort_by_key(|&i| nodes[i].file_count()),
+        SortColumn::Size | SortColumn::Percentage => order.sort_by_key(|&i| nodes[i].size),
+    }
+    if sort_order == SortOrder::Descending {
+        order.reverse();
+    }
+    order
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_list(
     ui: &mut egui::Ui,
     root_path: &Path,
     root: &Node,
     base: &[usize],
-    search_query: &str,
+    items: &[Vec<usize>],
+    order: &[usize],
+    searching: bool,
     sort_col: &mut SortColumn,
     sort_order: &mut SortOrder,
     selected: Option<&[usize]>,
     opts: ViewOpts,
+    scroll_to_selected: bool,
     out: &mut FrameOutput,
 ) {
     let lang = language(ui.ctx());
@@ -667,22 +700,14 @@ pub fn draw_list(
     }
     ui.add_space(4.0);
 
-    let query = search_query.trim().to_lowercase();
-    let mut items: Vec<(usize, &Node)> = node
-        .children()
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| is_visible(&c.name, &query, opts.show_hidden))
-        .collect();
-
     if items.is_empty() {
         ui.add_space(30.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new(lang.t(if query.is_empty() {
-                    "list.empty"
-                } else {
+                RichText::new(lang.t(if searching {
                     "list.noResults"
+                } else {
+                    "list.empty"
                 }))
                 .size(13.0)
                 .color(DIM),
@@ -691,55 +716,39 @@ pub fn draw_list(
         return;
     }
 
-    items.sort_by(|a, b| {
-        let ord = match sort_col {
-            SortColumn::Name => a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()),
-            SortColumn::Extension => {
-                let ext_a = Path::new(&a.1.name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("");
-                let ext_b = Path::new(&b.1.name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("");
-                ext_a.cmp(ext_b).then_with(|| a.1.name.cmp(&b.1.name))
-            }
-            SortColumn::FileCount => a.1.file_count().cmp(&b.1.file_count()),
-            SortColumn::Size | SortColumn::Percentage => a.1.size.cmp(&b.1.size),
-        };
-        match sort_order {
-            SortOrder::Ascending => ord,
-            SortOrder::Descending => ord.reverse(),
-        }
-    });
-
-    let max_size = items.iter().map(|(_, c)| c.size).max().unwrap_or(1).max(1);
+    // `items` parte sempre dal più grande.
+    let max_size = node_at(root, &items[0]).size.max(1);
+    let scroll_row = selected
+        .filter(|_| scroll_to_selected)
+        .and_then(|idx| order.iter().position(|&i| items[i] == idx));
 
     ScrollArea::vertical()
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .auto_shrink([false, false])
-        .show_rows(ui, 32.0, items.len(), |ui, range| {
+        .show_rows(ui, 32.0, order.len(), |ui, range| {
             let first_row = range.start;
-            for (offset, &(orig_idx, child)) in items[range].iter().enumerate() {
+            if let Some(row) = scroll_row {
+                let step = 32.0 + ui.spacing().item_spacing.y;
+                let top = ui.max_rect().top() + (row as f32 - first_row as f32) * step;
+                let target =
+                    Rect::from_min_size(Pos2::new(ui.max_rect().left(), top), Vec2::new(1.0, 32.0));
+                ui.scroll_to_rect(target, None);
+            }
+            for (offset, &item) in order[range].iter().enumerate() {
+                let v = &items[item];
+                let child = node_at(root, v);
                 let pct = if node.size > 0 {
                     child.size as f64 * 100.0 / node.size as f64
                 } else {
                     0.0
                 };
                 let (r, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
-                let resp = ui.interact(
-                    r,
-                    ui.make_persistent_id(("list_row", orig_idx)),
-                    Sense::click(),
-                );
+                let resp = ui.interact(r, ui.make_persistent_id(("list_row", v)), Sense::click());
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &child.name)
                 });
                 let p = ui.painter();
-                let mut v = base.to_vec();
-                v.push(orig_idx);
-                let is_selected = selected == Some(v.as_slice()) || opts.multi.contains(&v);
+                let is_selected = selected == Some(v.as_slice()) || opts.multi.contains(v);
                 if resp.hovered() || resp.has_focus() || is_selected {
                     p.rect_filled(r, 5.0, HOVER_ROW);
                 } else if (first_row + offset) % 2 == 0 {
@@ -777,7 +786,14 @@ pub fn draw_list(
                     let text = match col {
                         SortColumn::Name => {
                             cell.min.x += 30.0;
-                            child.name.clone()
+                            // I risultati della ricerca possono stare in sottocartelle.
+                            if v.len() > base.len() + 1 {
+                                let parent = &v[base.len()..v.len() - 1];
+                                let folder = path_at(Path::new(""), node, parent);
+                                format!("{}  ·  {}", child.name, folder.display())
+                            } else {
+                                child.name.clone()
+                            }
                         }
                         SortColumn::Extension if !child.is_dir() => Path::new(&child.name)
                             .extension()
@@ -810,19 +826,19 @@ pub fn draw_list(
                     resp.clone()
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(&child.name);
-                    out.hover = Some(info_for(root_path, root, pct as f32, &v));
+                    out.hover = Some(info_for(root_path, root, pct as f32, v));
                 }
                 let toggled = multi_click(&resp);
                 if toggled {
                     out.toggle = Some(v.clone());
                 } else if resp.clicked() || resp.secondary_clicked() {
-                    out.selected = Some(info_for(root_path, root, pct as f32, &v));
+                    out.selected = Some(info_for(root_path, root, pct as f32, v));
                 }
                 if !toggled {
                     if resp.clicked() && child.is_dir() {
                         out.action = Some(Action::Navigate(v.clone()));
                     } else if !child.is_dir() && should_open_file(&resp, is_selected) {
-                        out.action = Some(Action::OpenFile(path_at(root_path, root, &v)));
+                        out.action = Some(Action::OpenFile(path_at(root_path, root, v)));
                     }
                 }
                 item_context_menu(
@@ -830,7 +846,7 @@ pub fn draw_list(
                     &resp,
                     root_path,
                     root,
-                    &v,
+                    v,
                     &mut out.action,
                     &mut out.copy,
                     &mut out.status,
@@ -906,6 +922,7 @@ pub fn draw_top_items(
     root: &Node,
     base: &[usize],
     selected: Option<&[usize]>,
+    show_hidden: bool,
     out: &mut FrameOutput,
 ) {
     let lang = language(ui.ctx());
@@ -913,7 +930,13 @@ pub fn draw_top_items(
     if node.children().is_empty() {
         ui.label(RichText::new(lang.t("list.empty")).color(DIM));
     }
-    for (i, child) in node.children().iter().take(7).enumerate() {
+    let largest = node
+        .children()
+        .iter()
+        .enumerate()
+        .filter(|(_, child)| is_visible(&child.name, "", show_hidden))
+        .take(7);
+    for (i, child) in largest {
         let pct = if node.size > 0 {
             child.size as f32 * 100.0 / node.size as f32
         } else {
@@ -1044,6 +1067,8 @@ pub fn draw_details(
     ];
     let mut clicked = None;
     ui.horizontal_wrapped(|ui| {
+        // Margini ridotti: con etichette lunghe le azioni restano su tre righe.
+        ui.spacing_mut().button_padding.x = 8.0;
         for (i, label) in labels.into_iter().enumerate() {
             if ui
                 .add(

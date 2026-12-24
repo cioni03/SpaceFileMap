@@ -1,22 +1,22 @@
 use crate::{
     i18n::Text,
     model::{
-        is_visible, node_at, path_at, path_exists, remove_child, truncate, Action, Info, Message,
-        Node, SortColumn, SortOrder, View,
+        is_hidden, names_at, node_at, path_at, path_exists, remove_nodes, resolve_names, truncate,
+        visible_items, Action, Info, Message, Node, SortColumn, SortOrder, View,
     },
     platform::{
-        context_menu_installed, delete_to_trash, disk_space, install_context_menu,
-        is_protected_path, open_file, uninstall_context_menu, HOME_SHORTCUTS,
+        canonical_path, context_menu_installed, delete_to_trash, disk_space, home_dir,
+        install_context_menu, is_protected_path, open_file, uninstall_context_menu, HOME_SHORTCUTS,
     },
     scanner::{scan, ScanContext},
     settings::Settings,
     ui::{
         components::{accent_button, card, indeterminate_bar, logo},
         theme::{sb, ACCENT, ACCENT_2, BG, CARD, CONTROL_H, DIM, PANEL, RED, STROKE, TEXT},
-        updates::Updates,
+        updates::{background, Updates},
         views::{
             draw_composition, draw_details, draw_list, draw_map, draw_top_items, info_for,
-            FrameOutput, ViewOpts,
+            sort_items, FrameOutput, ViewOpts,
         },
     },
     updater::APP_VERSION,
@@ -26,6 +26,7 @@ use eframe::egui::{
     TextEdit, Vec2,
 };
 use std::{
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -57,6 +58,50 @@ enum InspectorTab {
     TopItems,
 }
 
+#[derive(Clone, Copy)]
+enum ExportFormat {
+    Csv,
+    Json,
+}
+
+/// Condizioni da cui dipendono gli elementi mostrati.
+#[derive(PartialEq)]
+struct VisibleKey {
+    revision: u64,
+    current: Vec<usize>,
+    query: String,
+    show_hidden: bool,
+}
+
+/// Elementi mostrati, condivisi da mappa, elenco e tastiera e ricalcolati solo quando serve.
+#[derive(Default)]
+struct Visible {
+    key: Option<VisibleKey>,
+    /// Dal più grande al più piccolo.
+    items: Vec<Vec<usize>>,
+    /// Posizioni in `items` secondo l'ordinamento scelto per l'elenco.
+    order: Vec<usize>,
+    sorted_by: Option<(SortColumn, SortOrder)>,
+}
+
+/// Posizione dell'utente espressa in nomi, valida anche se l'albero cambia.
+struct Place {
+    current: Vec<String>,
+    selected: Option<Vec<String>>,
+    back: Vec<Vec<String>>,
+    forward: Vec<Vec<String>>,
+}
+
+/// Spostamento nel Cestino in corso su un thread separato.
+struct Trashing {
+    result: Receiver<Vec<Result<(), String>>>,
+    items: Vec<Info>,
+    /// Usati se nel frattempo una nuova analisi ha sostituito l'albero.
+    names: Vec<Vec<String>>,
+    root_path: PathBuf,
+    results_id: u64,
+}
+
 pub struct SpaceFileMap {
     pub root: Option<Node>,
     pub root_path: PathBuf,
@@ -78,14 +123,24 @@ pub struct SpaceFileMap {
     back: Vec<Vec<usize>>,
     forward: Vec<Vec<usize>>,
     show_hidden: bool,
-    multi: Vec<Vec<usize>>,
+    multi: BTreeSet<Vec<usize>>,
+    visible: Visible,
+    /// Cambia a ogni modifica dell'albero.
+    revision: u64,
+    scroll_to_selected: bool,
+    focused: Option<egui::Id>,
     nav_at: Option<Instant>,
     disk: Option<(u64, u64)>,
-    export_request: bool,
+    disk_request: Option<PathBuf>,
+    disk_result: Option<Receiver<Option<(u64, u64)>>>,
+    export_request: Option<ExportFormat>,
+    exporting: Option<(String, Receiver<std::io::Result<()>>)>,
+    trashing: Option<Trashing>,
     pub scan_start: Instant,
     pub scan_secs: Option<f64>,
     pub status_at: Option<Instant>,
     pub pending_delete: Vec<Info>,
+    pending_protected: bool,
     pub quick: Vec<(&'static str, PathBuf)>,
     pub sort_col: SortColumn,
     pub sort_order: SortOrder,
@@ -103,11 +158,7 @@ pub struct SpaceFileMap {
 
 impl SpaceFileMap {
     pub fn new(settings: Settings) -> Self {
-        let home = PathBuf::from(
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .unwrap_or_else(|_| ".".into()),
-        );
+        let home = home_dir().unwrap_or_else(|| ".".into());
         let quick = quick_folders(&home);
         Self {
             root: None,
@@ -130,14 +181,23 @@ impl SpaceFileMap {
             back: Vec::new(),
             forward: Vec::new(),
             show_hidden: true,
-            multi: Vec::new(),
+            multi: BTreeSet::new(),
+            visible: Visible::default(),
+            revision: 0,
+            scroll_to_selected: false,
+            focused: None,
             nav_at: None,
-            disk: disk_space(&home),
-            export_request: false,
+            disk: None,
+            disk_request: Some(home.clone()),
+            disk_result: None,
+            export_request: None,
+            exporting: None,
+            trashing: None,
             scan_start: Instant::now(),
             scan_secs: None,
             status_at: None,
             pending_delete: Vec::new(),
+            pending_protected: false,
             quick,
             sort_col: SortColumn::Size,
             sort_order: SortOrder::Descending,
@@ -203,11 +263,14 @@ impl SpaceFileMap {
 
         // Espande "~" senza leggere la cartella dal thread della UI.
         let mut path = path;
-        if let Some(rest) = path.display().to_string().strip_prefix("~/") {
-            if let Ok(home) = std::env::var("HOME") {
-                path = Path::new(&home).join(rest);
-            }
+        if let (Ok(rest), Some(home)) = (path.strip_prefix("~"), home_dir()) {
+            path = if rest.as_os_str().is_empty() {
+                home
+            } else {
+                home.join(rest)
+            };
         }
+        let personal_folders = self.settings.personal_folders;
         let cancel_token = Arc::new(AtomicBool::new(false));
         self.cancel_token = Some(cancel_token.clone());
         self.busy = true;
@@ -231,14 +294,15 @@ impl SpaceFileMap {
             if cancel_token.load(Ordering::Relaxed) {
                 return;
             }
-            let target_path = match path.canonicalize() {
+            let target_path = match canonical_path(&path) {
                 Ok(path) => path,
                 Err(error) => {
                     let _ = tx.send(Message::Failed(scan_error(&error)));
                     return;
                 }
             };
-            let ctx = ScanContext::new(cancel_token.clone());
+            let mut ctx = ScanContext::new(cancel_token.clone());
+            ctx.personal_folders = personal_folders;
             if let Ok(mut current) = ctx.current_path.write() {
                 *current = target_path.display().to_string();
             }
@@ -342,23 +406,142 @@ impl SpaceFileMap {
         }
     }
 
+    fn place(&self) -> Option<Place> {
+        let root = self.root.as_ref()?;
+        let names = |paths: &[Vec<usize>]| paths.iter().map(|idx| names_at(root, idx)).collect();
+        Some(Place {
+            current: names_at(root, &self.current),
+            selected: self.selected.as_ref().map(|info| names_at(root, &info.idx)),
+            back: names(&self.back),
+            forward: names(&self.forward),
+        })
+    }
+
+    /// Ritrova la posizione dopo una modifica dell'albero. Se la cartella aperta non
+    /// esiste più, resta sulla più vicina tra quelle che la contenevano.
+    fn restore_place(&mut self, place: Option<Place>) {
+        self.revision += 1;
+        self.multi.clear();
+        self.hover = None;
+        self.selected = None;
+        self.current.clear();
+        self.back.clear();
+        self.forward.clear();
+        let (Some(place), Some(root)) = (place, self.root.as_ref()) else {
+            return;
+        };
+        let folder = |names: &[String]| {
+            let mut idx = resolve_names(root, names);
+            while !node_at(root, &idx).is_dir() {
+                idx.pop();
+            }
+            idx
+        };
+        let history = |paths: &[Vec<String>]| -> Vec<Vec<usize>> {
+            paths
+                .iter()
+                .map(|names| (folder(names), names.len()))
+                .filter(|(idx, len)| idx.len() == *len)
+                .map(|(idx, _)| idx)
+                .collect()
+        };
+        self.current = folder(&place.current);
+        self.back = history(&place.back);
+        self.forward = history(&place.forward);
+        if let Some(names) = place.selected {
+            let idx = resolve_names(root, &names);
+            if idx.len() == names.len() && idx.len() > self.current.len() {
+                self.selected = self.info_at(&idx);
+            }
+        }
+    }
+
+    /// Modifica l'albero mantenendo cartella aperta, selezione e cronologia.
+    fn update_tree(&mut self, change: impl FnOnce(&mut Node)) {
+        let place = self.place();
+        if let Some(root) = self.root.as_mut() {
+            change(root);
+        }
+        self.restore_place(place);
+    }
+
+    fn set_disk_usage(&mut self, enabled: bool) {
+        self.settings.disk_usage = enabled;
+        self.save_settings();
+        self.update_tree(Node::swap_measure);
+    }
+
+    fn save_settings(&mut self) {
+        self.settings_message = self
+            .settings
+            .save()
+            .err()
+            .map(|error| (Text::value("settings.saveError", "error", error), true));
+    }
+
     fn query(&self) -> String {
         self.search_query.trim().to_lowercase()
     }
 
-    /// Indici dei figli visibili della cartella corrente, nell'ordine della mappa.
-    fn visible_children(&self) -> Vec<usize> {
+    /// Aggiorna gli elementi mostrati. Quando cambiano, quelli usciti dalla vista
+    /// vengono deselezionati: nessuna azione deve toccare elementi non visibili.
+    fn refresh_visible(&mut self) {
+        let Some(root) = self.root.as_ref() else {
+            self.visible = Visible::default();
+            return;
+        };
+        let key = VisibleKey {
+            revision: self.revision,
+            current: self.current.clone(),
+            query: self.query(),
+            show_hidden: self.show_hidden,
+        };
+        if self.visible.key.as_ref() != Some(&key) {
+            let items = visible_items(root, &self.current, &key.query, self.show_hidden);
+            let shown: HashSet<&[usize]> = items.iter().map(Vec::as_slice).collect();
+            let depth = self.current.len();
+            let is_shown = |idx: &[usize]| {
+                path_exists(root, idx)
+                    && (depth + 1..=idx.len()).any(|len| shown.contains(&idx[..len]))
+                    && (self.show_hidden
+                        || (depth + 1..=idx.len())
+                            .all(|len| !is_hidden(&node_at(root, &idx[..len]).name)))
+            };
+            self.multi.retain(|idx| is_shown(idx));
+            if self
+                .selected
+                .as_ref()
+                .is_some_and(|info| !is_shown(&info.idx))
+            {
+                self.selected = None;
+            }
+            self.visible = Visible {
+                key: Some(key),
+                items,
+                ..Visible::default()
+            };
+        }
+        let sorting = (self.sort_col, self.sort_order);
+        if self.visible.sorted_by != Some(sorting) {
+            self.visible.order =
+                sort_items(root, &self.visible.items, self.sort_col, self.sort_order);
+            self.visible.sorted_by = Some(sorting);
+        }
+    }
+
+    /// Elementi mostrati nell'ordine della vista attiva. La mappa non disegna quelli vuoti.
+    fn navigable(&self) -> Vec<&Vec<usize>> {
         let Some(root) = self.root.as_ref() else {
             return Vec::new();
         };
-        let query = self.query();
-        node_at(root, &self.current)
-            .children()
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.size > 0 && is_visible(&c.name, &query, self.show_hidden))
-            .map(|(i, _)| i)
-            .collect()
+        let items = &self.visible.items;
+        match self.mode {
+            View::List => self.visible.order.iter().map(|&i| &items[i]).collect(),
+            View::Map => items
+                .iter()
+                .filter(|idx| node_at(root, idx).size > 0)
+                .collect(),
+        }
     }
 
     fn info_at(&self, idx: &[usize]) -> Option<Info> {
@@ -366,7 +549,13 @@ impl SpaceFileMap {
         if !path_exists(root, idx) {
             return None;
         }
-        let parent = node_at(root, &idx[..idx.len().saturating_sub(1)]);
+        // Durante una ricerca la quota si riferisce alla cartella aperta, come nelle viste.
+        let parent_len = if self.query().is_empty() {
+            idx.len().saturating_sub(1)
+        } else {
+            self.current.len().min(idx.len())
+        };
+        let parent = node_at(root, &idx[..parent_len]);
         let pct = if parent.size > 0 {
             node_at(root, idx).size as f32 * 100.0 / parent.size as f32
         } else {
@@ -375,69 +564,188 @@ impl SpaceFileMap {
         Some(info_for(&self.root_path, root, pct, idx))
     }
 
-    /// Sposta la selezione al fratello precedente/successivo (frecce).
+    /// Sposta la selezione all'elemento precedente/successivo (frecce).
     fn move_selection(&mut self, step: isize) {
-        let siblings = self.visible_children();
-        if siblings.is_empty() {
+        self.refresh_visible();
+        let items = self.navigable();
+        if items.is_empty() {
             return;
         }
-        let current = self.selected.as_ref().and_then(|info| {
-            (info.idx.len() == self.current.len() + 1 && info.idx.starts_with(&self.current))
-                .then(|| siblings.iter().position(|&i| Some(&i) == info.idx.last()))
-                .flatten()
-        });
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|info| items.iter().position(|idx| **idx == info.idx));
         let next = match current {
-            Some(pos) => (pos as isize + step).clamp(0, siblings.len() as isize - 1) as usize,
+            Some(pos) => (pos as isize + step).clamp(0, items.len() as isize - 1) as usize,
             None => 0,
         };
-        let mut idx = self.current.clone();
-        idx.push(siblings[next]);
+        let idx = items[next].clone();
         if let Some(info) = self.info_at(&idx) {
             self.selected = Some(info);
+            self.scroll_to_selected = true;
             self.inspector_tab = InspectorTab::Details;
         }
     }
 
     fn select_all(&mut self) {
-        self.multi = self
-            .visible_children()
-            .into_iter()
-            .map(|i| {
-                let mut idx = self.current.clone();
-                idx.push(i);
-                idx
-            })
-            .collect();
+        self.refresh_visible();
+        self.multi = self.navigable().into_iter().cloned().collect();
+    }
+
+    /// Selezione multipla senza gli elementi già compresi in una cartella selezionata.
+    fn multi_roots(&self) -> Vec<&Vec<usize>> {
+        let mut roots: Vec<&Vec<usize>> = Vec::new();
+        // In ordine, il contenuto di una cartella segue subito la cartella.
+        for idx in &self.multi {
+            if !roots.last().is_some_and(|last| idx.starts_with(last)) {
+                roots.push(idx);
+            }
+        }
+        roots
     }
 
     /// Elementi da eliminare: la selezione multipla oppure l'elemento selezionato.
-    fn trash_targets(&self) -> Vec<Info> {
-        let mut targets: Vec<Info> = if self.multi.is_empty() {
+    fn trash_targets(&mut self) -> Vec<Info> {
+        self.refresh_visible();
+        if self.multi.is_empty() {
             self.selected.iter().cloned().collect()
         } else {
-            self.multi
-                .iter()
+            self.multi_roots()
+                .into_iter()
                 .filter_map(|idx| self.info_at(idx))
                 .collect()
-        };
-        // Se una cartella è selezionata, i suoi contenuti seguono già lo stesso destino.
-        let all: Vec<Vec<usize>> = targets.iter().map(|t| t.idx.clone()).collect();
-        targets.retain(|t| {
-            !all.iter()
-                .any(|other| other.len() < t.idx.len() && t.idx.starts_with(other))
-        });
-        targets
-    }
-
-    fn toggle_multi(&mut self, idx: Vec<usize>) {
-        if let Some(pos) = self.multi.iter().position(|m| *m == idx) {
-            self.multi.remove(pos);
-        } else {
-            self.multi.push(idx);
         }
     }
 
-    fn export(&mut self, lang: crate::i18n::Language) {
+    fn request_delete(&mut self, targets: Vec<Info>) {
+        if self.trashing.is_some() {
+            return;
+        }
+        self.pending_protected = targets
+            .iter()
+            .any(|target| is_protected_path(Path::new(&target.path)));
+        self.pending_delete = targets;
+    }
+
+    fn start_trash(&mut self, ctx: &egui::Context) {
+        let items = std::mem::take(&mut self.pending_delete);
+        let Some(root) = self.root.as_ref() else {
+            return;
+        };
+        let names = items.iter().map(|item| names_at(root, &item.idx)).collect();
+        let paths: Vec<PathBuf> = items
+            .iter()
+            .map(|item| path_at(&self.root_path, root, &item.idx))
+            .collect();
+        self.trashing = Some(Trashing {
+            result: background(ctx, move || {
+                paths.iter().map(|path| delete_to_trash(path)).collect()
+            }),
+            items,
+            names,
+            root_path: self.root_path.clone(),
+            results_id: self.results_id,
+        });
+    }
+
+    fn poll_trash(&mut self) {
+        let Some(trashing) = &self.trashing else {
+            return;
+        };
+        let results = match trashing.result.try_recv() {
+            Ok(results) => results,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+        };
+        let trashing = self.trashing.take().unwrap();
+        self.finish_trash(trashing, results);
+    }
+
+    fn finish_trash(&mut self, trashing: Trashing, results: Vec<Result<(), String>>) {
+        let total = trashing.items.len();
+        let same_tree = trashing.results_id == self.results_id;
+        let mut removed = Vec::new();
+        let mut last_name = String::new();
+        let mut done = 0usize;
+        let mut reason = None;
+        for ((item, names), result) in trashing.items.iter().zip(&trashing.names).zip(results) {
+            match result {
+                Ok(()) => {
+                    done += 1;
+                    last_name.clone_from(&item.name);
+                    if same_tree {
+                        removed.push(item.idx.clone());
+                    } else if trashing.root_path == self.root_path {
+                        // La nuova analisi può aver letto l'elemento prima che sparisse.
+                        if let Some(root) = self.root.as_ref() {
+                            let idx = resolve_names(root, names);
+                            if idx.len() == names.len() {
+                                removed.push(idx);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    reason.get_or_insert(error);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            self.update_tree(|root| remove_nodes(root, removed));
+        }
+        if done == total && done == 1 {
+            self.status = Text::value("trash.moved", "name", truncate(&last_name, 30));
+        } else if done == total {
+            self.status = Text::count("trash.movedMany", done as u64);
+        } else {
+            self.error =
+                Some(Text::count("trash.partialError", (total - done) as u64).with_detail(reason));
+            self.status = "trash.failed".into();
+        }
+        self.status_at = Some(Instant::now());
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.disk_request.take() {
+            self.disk_result = Some(background(ctx, move || disk_space(&path)));
+        }
+        if let Some(result) = &self.disk_result {
+            match result.try_recv() {
+                Ok(disk) => {
+                    self.disk = disk;
+                    self.disk_result = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.disk_result = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.poll_trash();
+        if let Some((name, result)) = &self.exporting {
+            let result = match result.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(error) => Err(std::io::Error::other(error)),
+            };
+            match result {
+                Ok(()) => self.status = Text::value("export.done", "name", name),
+                Err(error) => {
+                    self.error = Some(Text::value("export.error", "error", error));
+                    self.status = "common.error".into();
+                }
+            }
+            self.exporting = None;
+            self.status_at = Some(Instant::now());
+        }
+    }
+
+    fn toggle_multi(&mut self, idx: Vec<usize>) {
+        if !self.multi.remove(&idx) {
+            self.multi.insert(idx);
+        }
+    }
+
+    fn export(&mut self, ctx: &egui::Context, format: ExportFormat) {
+        let lang = self.settings.language;
         let Some(root) = self.root.as_ref() else {
             return;
         };
@@ -454,37 +762,30 @@ impl SpaceFileMap {
                 }
             })
             .collect();
+        let (name, extension) = match format {
+            ExportFormat::Csv => ("CSV", "csv"),
+            ExportFormat::Json => ("JSON", "json"),
+        };
         let Some(path) = rfd::FileDialog::new()
             .set_title(lang.t("export.title"))
-            .set_file_name(format!("{stem}.csv"))
-            .add_filter("CSV", &["csv"])
-            .add_filter("JSON", &["json"])
+            .set_file_name(format!("{stem}.{extension}"))
+            .add_filter(name, &[extension])
             .save_file()
         else {
             return;
         };
-        let json = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-        let result = std::fs::File::create(&path).and_then(|file| {
-            let mut out = std::io::BufWriter::new(file);
-            if json {
-                crate::export::write_json(&mut out, node)?;
-            } else {
-                crate::export::write_csv(&mut out, &base, node)?;
+        // Copia l'albero: si può continuare a usare l'app durante la scrittura.
+        let node = node.clone();
+        let name = crate::model::file_name(&path);
+        let result = background(ctx, move || {
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            match format {
+                ExportFormat::Csv => crate::export::write_csv(&mut out, &base, &node)?,
+                ExportFormat::Json => crate::export::write_json(&mut out, &node)?,
             }
             std::io::Write::flush(&mut out)
         });
-        match result {
-            Ok(()) => {
-                self.status = Text::value("export.done", "name", crate::model::file_name(&path));
-            }
-            Err(error) => {
-                self.error = Some(Text::value("export.error", "error", error));
-                self.status = "common.error".into();
-            }
-        }
-        self.status_at = Some(Instant::now());
+        self.exporting = Some((name, result));
     }
 
     fn draw_header(&mut self, ctx: &egui::Context) -> (bool, bool) {
@@ -600,6 +901,7 @@ impl SpaceFileMap {
         };
         let node = node_at(root, &self.current);
         let mut jump = None;
+        let mut disk_usage = self.settings.disk_usage;
         egui::TopBottomPanel::top("results_toolbar")
             .default_height(90.0)
             .frame(
@@ -725,17 +1027,36 @@ impl SpaceFileMap {
                     egui::Popup::menu(&more).show(|ui| {
                         ui.checkbox(&mut self.show_hidden, lang.t("dashboard.hidden"))
                             .on_hover_text(lang.t("dashboard.hiddenHint"));
-                        if ui
-                            .button(lang.t("dashboard.export"))
-                            .on_hover_text(lang.t("dashboard.exportHint"))
-                            .clicked()
-                        {
-                            self.export_request = true;
-                            ui.close();
+                        if cfg!(unix) {
+                            ui.add_enabled(
+                                self.trashing.is_none(),
+                                egui::Checkbox::new(&mut disk_usage, lang.t("dashboard.diskUsage")),
+                            )
+                            .on_hover_text(lang.t("dashboard.diskUsageHint"));
+                        }
+                        ui.separator();
+                        for (label, format) in [
+                            ("dashboard.exportCsv", ExportFormat::Csv),
+                            ("dashboard.exportJson", ExportFormat::Json),
+                        ] {
+                            if ui
+                                .add_enabled(self.exporting.is_none(), Button::new(lang.t(label)))
+                                .on_hover_text(lang.t("dashboard.exportHint"))
+                                .clicked()
+                            {
+                                self.export_request = Some(format);
+                                ui.close();
+                            }
                         }
                     });
                 });
             });
+        if disk_usage != self.settings.disk_usage {
+            self.set_disk_usage(disk_usage);
+            if let Some((message, _)) = self.settings_message.take() {
+                self.error = Some(message);
+            }
+        }
         if let Some(k) = jump {
             self.navigate(self.current[..k].to_vec());
         }
@@ -858,12 +1179,15 @@ impl SpaceFileMap {
     }
 
     fn draw_multi_bar(&mut self, ctx: &egui::Context) {
-        if self.multi.is_empty() || self.root.is_none() {
+        let Some(root) = self.root.as_ref().filter(|_| !self.multi.is_empty()) else {
             return;
-        }
+        };
         let lang = self.settings.language;
-        let targets = self.trash_targets();
-        let size: u64 = targets.iter().map(|t| t.size).sum();
+        let size: u64 = self
+            .multi_roots()
+            .into_iter()
+            .map(|idx| node_at(root, idx).size)
+            .sum();
         let text = format!(
             "{}  ·  {}",
             lang.plural("multi.selected", self.multi.len() as u64),
@@ -881,7 +1205,8 @@ impl SpaceFileMap {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(text).font(sb(12.5)).color(TEXT));
                     trash = ui
-                        .add(
+                        .add_enabled(
+                            self.trashing.is_none(),
                             Button::new(
                                 RichText::new(lang.t("trash.moveEllipsis"))
                                     .color(Color32::from_rgb(36, 13, 15)),
@@ -896,7 +1221,8 @@ impl SpaceFileMap {
                 });
             });
         if trash {
-            self.pending_delete = targets;
+            let targets = self.trash_targets();
+            self.request_delete(targets);
         }
         if clear {
             self.multi.clear();
@@ -920,6 +1246,13 @@ impl SpaceFileMap {
                 ),
                 self.progress_path.clone(),
             )
+        } else if self.trashing.is_some() || self.exporting.is_some() {
+            let text = lang.t(if self.trashing.is_some() {
+                "trash.moving"
+            } else {
+                "export.saving"
+            });
+            (text.to_owned(), text.to_owned())
         } else if fresh.is_some() || self.root.is_none() {
             let text = self.status.render(lang);
             (text.clone(), text)
@@ -942,7 +1275,7 @@ impl SpaceFileMap {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if self.busy {
+                    if self.busy || self.trashing.is_some() || self.exporting.is_some() {
                         ui.add(egui::Spinner::new().size(14.0));
                     }
                     if let Some(skipped) = self
@@ -1057,6 +1390,7 @@ impl SpaceFileMap {
                         root,
                         &self.current,
                         self.selected.as_ref().map(|info| info.idx.as_slice()),
+                        self.show_hidden,
                         out,
                     );
                 }),
@@ -1231,13 +1565,7 @@ impl SpaceFileMap {
                                     && lang != language
                                 {
                                     self.settings.language = language;
-                                    self.settings_message =
-                                        self.settings.save().err().map(|error| {
-                                            (
-                                                Text::value("settings.saveError", "error", error),
-                                                true,
-                                            )
-                                        });
+                                    self.save_settings();
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                                         language.t("app.title").into(),
                                     ));
@@ -1249,6 +1577,17 @@ impl SpaceFileMap {
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(4.0);
+                if cfg!(target_os = "macos")
+                    && ui
+                        .checkbox(
+                            &mut self.settings.personal_folders,
+                            lang.t("settings.personalFolders"),
+                        )
+                        .on_hover_text(lang.t("settings.personalFoldersHint"))
+                        .changed()
+                {
+                    self.save_settings();
+                }
                 ui.label(RichText::new(lang.t("settings.contextMenu")).strong());
                 ui.add(Label::new(lang.t("settings.contextDescription")).wrap());
                 if ui
@@ -1263,7 +1602,7 @@ impl SpaceFileMap {
                         match if installed {
                             uninstall_context_menu()
                         } else {
-                            install_context_menu()
+                            install_context_menu(lang.t("integration.menuLabel"))
                         } {
                             Ok(()) => {
                                 self.menu_installed = Some(!installed);
@@ -1347,6 +1686,8 @@ impl SpaceFileMap {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let mut pick = false;
         let typing = ctx.wants_keyboard_input();
+        // Con Esc egui toglie il focus prima di questo punto: conta quello del fotogramma scorso.
+        let focused = self.focused;
         let consume = |mods: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(mods, key));
 
         if consume(Modifiers::COMMAND, Key::O) {
@@ -1368,8 +1709,10 @@ impl SpaceFileMap {
             self.go_forward();
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if typing {
+            if focused == Some(search_id()) {
                 self.search_query.clear();
+            } else if focused.is_some() {
+                // Esc esce soltanto dal campo o dal controllo attivo.
             } else if !self.multi.is_empty() {
                 self.multi.clear();
             } else if self.selected.is_some() {
@@ -1387,7 +1730,7 @@ impl SpaceFileMap {
         if consume(Modifiers::NONE, Key::Delete) || consume(Modifiers::COMMAND, Key::Backspace) {
             let targets = self.trash_targets();
             if !targets.is_empty() {
-                self.pending_delete = targets;
+                self.request_delete(targets);
             }
         }
         for (key, step) in [
@@ -1420,6 +1763,7 @@ impl eframe::App for SpaceFileMap {
         }
         let lang = self.settings.language;
         super::set_language(ctx, lang);
+        self.poll_background(ctx);
         if let Some(rx) = &self.receiver {
             loop {
                 match rx.try_recv() {
@@ -1434,28 +1778,34 @@ impl eframe::App for SpaceFileMap {
                         self.cancel_token = None;
                         match message {
                             Message::Done {
-                                root,
+                                mut root,
                                 count,
                                 root_path,
                                 skipped_paths,
                             } => {
                                 self.skipped_paths = skipped_paths;
                                 self.skipped_open = false;
-                                self.back.clear();
-                                self.forward.clear();
-                                self.multi.clear();
-                                self.disk = disk_space(&root_path).or(self.disk);
+                                self.disk_request = Some(root_path.clone());
                                 self.nav_at = None;
                                 self.status = Text::count("scan.complete", count as u64);
                                 self.status_at = Some(Instant::now());
                                 self.path_input = root_path.display().to_string();
+                                // Aggiornando la stessa cartella si resta dove si era.
+                                let place = if self.root_path == root_path {
+                                    self.place()
+                                } else {
+                                    None
+                                };
+                                if place.is_none() {
+                                    self.search_query.clear();
+                                }
+                                if self.settings.disk_usage {
+                                    root.swap_measure();
+                                }
                                 self.root = Some(root);
                                 self.root_path = root_path;
-                                self.current.clear();
-                                self.selected = None;
-                                self.hover = None;
+                                self.restore_place(place);
                                 self.pending_delete.clear();
-                                self.search_query.clear();
                                 self.results_id = self.results_id.wrapping_add(1);
                                 self.scan_secs = Some(self.scan_start.elapsed().as_secs_f64());
                             }
@@ -1499,6 +1849,7 @@ impl eframe::App for SpaceFileMap {
         let wide = ctx.screen_rect().width() >= SIDEBAR_MIN_WIDTH;
         let (mut pick_folder, scan_now) = self.draw_header(ctx);
         self.draw_navigation(ctx, wide);
+        self.refresh_visible();
         self.draw_multi_bar(ctx);
         self.draw_footer(ctx);
 
@@ -1566,7 +1917,8 @@ impl eframe::App for SpaceFileMap {
                                 &self.root_path,
                                 root,
                                 &self.current,
-                                &self.search_query,
+                                &self.visible.items,
+                                !self.search_query.trim().is_empty(),
                                 self.selected.as_ref().map(|info| info.idx.as_slice()),
                                 opts,
                                 &mut out,
@@ -1580,11 +1932,14 @@ impl eframe::App for SpaceFileMap {
                                         &self.root_path,
                                         root,
                                         &self.current,
-                                        &self.search_query,
+                                        &self.visible.items,
+                                        &self.visible.order,
+                                        !self.search_query.trim().is_empty(),
                                         &mut self.sort_col,
                                         &mut self.sort_order,
                                         self.selected.as_ref().map(|info| info.idx.as_slice()),
                                         opts,
+                                        std::mem::take(&mut self.scroll_to_selected),
                                         &mut out,
                                     );
                                 },
@@ -1608,7 +1963,7 @@ impl eframe::App for SpaceFileMap {
             self.toggle_multi(idx);
         }
         if let Some(info) = out.delete {
-            self.pending_delete = vec![info];
+            self.request_delete(vec![info]);
         }
 
         let modal_open = !self.pending_delete.is_empty() || self.settings_open || self.skipped_open;
@@ -1618,10 +1973,7 @@ impl eframe::App for SpaceFileMap {
         let modal_open = modal_open || !self.pending_delete.is_empty();
         if !self.pending_delete.is_empty() {
             let total: u64 = self.pending_delete.iter().map(|req| req.size).sum();
-            let protected = self
-                .pending_delete
-                .iter()
-                .any(|req| is_protected_path(Path::new(&req.path)));
+            let protected = self.pending_protected;
             let modal = egui::Modal::new(egui::Id::new("confirm_trash"))
                 .frame(modal_frame(ctx))
                 .show(ctx, |ui| {
@@ -1633,15 +1985,22 @@ impl eframe::App for SpaceFileMap {
                     } else {
                         lang.t("trash.confirm").to_owned()
                     });
-                    for req in self.pending_delete.iter().take(5) {
-                        ui.add(Label::new(RichText::new(&req.name).font(sb(14.5))).truncate())
-                            .on_hover_text(&req.path);
-                    }
+                    // Tutti i nomi, non solo i primi: si deve poter controllare cosa si elimina.
+                    ScrollArea::vertical()
+                        .max_height(150.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, 20.0, self.pending_delete.len(), |ui, rows| {
+                            for req in &self.pending_delete[rows] {
+                                ui.add_sized(
+                                    [ui.available_width(), 20.0],
+                                    Label::new(RichText::new(&req.name).font(sb(14.5)))
+                                        .truncate()
+                                        .halign(egui::Align::Min),
+                                )
+                                .on_hover_text(&req.path);
+                            }
+                        });
                     if many {
-                        if self.pending_delete.len() > 5 {
-                            let more = (self.pending_delete.len() - 5) as u64;
-                            ui.label(RichText::new(lang.plural("trash.andMore", more)).color(DIM));
-                        }
                         ui.label(RichText::new(lang.size(total)).color(DIM));
                     } else {
                         let req = &self.pending_delete[0];
@@ -1679,37 +2038,7 @@ impl eframe::App for SpaceFileMap {
                 });
             let (confirm, cancel) = modal.inner;
             if confirm {
-                let mut requests = std::mem::take(&mut self.pending_delete);
-                // Dall'ultimo al primo: rimuovere un nodo sposta gli indici dei successivi.
-                requests.sort_by(|a, b| b.idx.cmp(&a.idx));
-                let total_requests = requests.len();
-                let mut done = 0usize;
-                let mut last_name = String::new();
-                for req in requests {
-                    // Il risultato può essere sostituito solo da una nuova scansione.
-                    if delete_to_trash(Path::new(&req.path)) {
-                        if let Some(root) = self.root.as_mut() {
-                            remove_child(root, &req.idx);
-                        }
-                        done += 1;
-                        last_name = req.name;
-                    }
-                }
-                self.selected = None;
-                self.hover = None;
-                self.multi.clear();
-                if done == total_requests && done == 1 {
-                    self.status = Text::value("trash.moved", "name", truncate(&last_name, 30));
-                } else if done == total_requests {
-                    self.status = Text::count("trash.movedMany", done as u64);
-                } else {
-                    self.error = Some(Text::count(
-                        "trash.partialError",
-                        (total_requests - done) as u64,
-                    ));
-                    self.status = "trash.failed".into();
-                }
-                self.status_at = Some(Instant::now());
+                self.start_trash(ctx);
             } else if cancel || modal.should_close() {
                 self.pending_delete.clear();
             }
@@ -1719,8 +2048,8 @@ impl eframe::App for SpaceFileMap {
             self.draw_skipped(ctx);
         }
 
-        if std::mem::take(&mut self.export_request) {
-            self.export(lang);
+        if let Some(format) = self.export_request.take() {
+            self.export(ctx, format);
         }
 
         if pick_folder && !self.busy {
@@ -1771,9 +2100,13 @@ impl eframe::App for SpaceFileMap {
         if self.settings_open {
             self.draw_settings(ctx);
         } else if self.pending_delete.is_empty() && !self.skipped_open {
-            self.updates
-                .draw(ctx, !self.busy && self.scan_workers.is_empty());
+            let idle = !self.busy
+                && self.scan_workers.is_empty()
+                && self.trashing.is_none()
+                && self.exporting.is_none();
+            self.updates.draw(ctx, idle);
         }
+        self.focused = ctx.memory(|memory| memory.focused());
     }
 }
 
@@ -1944,17 +2277,295 @@ mod tests {
         assert_eq!(app.selected.as_ref().unwrap().idx, vec![1]);
         app.show_hidden = false;
         app.navigate(vec![0]);
-        assert_eq!(app.visible_children(), vec![0]);
+        app.refresh_visible();
+        assert_eq!(app.visible.items, vec![vec![0, 0]]);
     }
 
     #[test]
     fn trash_targets_drop_items_inside_selected_folders() {
         let mut app = tree();
-        app.multi = vec![vec![0], vec![0, 0], vec![1]];
+        app.multi = BTreeSet::from([vec![0], vec![0, 0], vec![1]]);
         let targets: Vec<_> = app.trash_targets().into_iter().map(|t| t.idx).collect();
         assert_eq!(targets, vec![vec![0], vec![1]]);
         app.toggle_multi(vec![1]);
         assert_eq!(app.multi.len(), 2);
+    }
+
+    fn folder(name: &str, children: Vec<Node>) -> Node {
+        let mut stats = Stats {
+            dirs: 1,
+            ..Stats::default()
+        };
+        children.iter().for_each(|child| stats.add(&child.stats()));
+        let size = children.iter().map(|child| child.size).sum();
+        Node::new_dir(name.into(), size, children, stats)
+    }
+
+    fn file(name: &str, size: u64) -> Node {
+        Node::new_file(name.into(), size, Cat::Doc)
+    }
+
+    fn app_with(children: Vec<Node>) -> SpaceFileMap {
+        SpaceFileMap {
+            root: Some(folder("root", children)),
+            root_path: PathBuf::from("/root"),
+            show_inspector: false,
+            ..Default::default()
+        }
+    }
+
+    fn open_name(app: &SpaceFileMap) -> &str {
+        &node_at(app.root.as_ref().unwrap(), &app.current).name
+    }
+
+    fn themed() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        crate::ui::theme::install_theme(&ctx);
+        ctx
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn history_follows_folders_after_a_deletion() {
+        let mut app = app_with(vec![
+            folder("A", vec![file("a", 30)]),
+            folder("B", vec![file("b", 20)]),
+            folder("C", vec![file("c", 10)]),
+        ]);
+        for idx in [vec![0], vec![1], vec![]] {
+            app.navigate(idx);
+        }
+        app.update_tree(|root| remove_nodes(root, vec![vec![0]]));
+        app.go_back();
+        assert_eq!(open_name(&app), "B");
+        app.go_back();
+        assert_eq!(open_name(&app), "root", "the deleted folder is skipped");
+    }
+
+    #[test]
+    fn filtering_deselects_items_that_are_no_longer_shown() {
+        let mut app = app_with(vec![
+            folder("docs", vec![file("junk.txt", 9), file("keep.txt", 1)]),
+            file("photo.jpg", 5),
+            file(".secret", 3),
+        ]);
+        app.select_all();
+        assert_eq!(app.multi.len(), 3);
+        app.selected = app.info_at(&[1]);
+        app.show_hidden = false;
+        assert_eq!(app.trash_targets().len(), 2);
+        app.search_query = "junk".into();
+        app.refresh_visible();
+        assert!(app.multi.is_empty() && app.selected.is_none());
+        assert!(app.trash_targets().is_empty());
+        app.select_all();
+        let targets = app.trash_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "junk.txt");
+        assert!((targets[0].pct - 50.0).abs() < 0.1, "{}", targets[0].pct);
+    }
+
+    #[test]
+    fn keyboard_follows_the_sorted_list_and_includes_empty_files() {
+        let mut app = app_with(vec![file("z", 3), file("a", 2), file("m", 0)]);
+        app.select_all();
+        assert_eq!(app.multi.len(), 2, "the map does not draw empty files");
+        app.mode = View::List;
+        app.sort_col = SortColumn::Name;
+        app.sort_order = SortOrder::Ascending;
+        app.select_all();
+        assert_eq!(app.multi.len(), 3);
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            app.move_selection(1);
+            names.push(app.selected.as_ref().unwrap().name.clone());
+        }
+        assert_eq!(names, ["a", "m", "z"]);
+    }
+
+    #[test]
+    fn keyboard_selection_scrolls_the_list() {
+        let ctx = themed();
+        let mut app = app_with(
+            (0..200)
+                .map(|i| file(&format!("f{i:03}"), 200 - i))
+                .collect(),
+        );
+        app.mode = View::List;
+        let mut output = draw(&mut app, &ctx, 560.0, vec![]);
+        assert!(find_visible_label(&output, "f060").is_none());
+        for _ in 0..61 {
+            app.move_selection(1);
+        }
+        for _ in 0..40 {
+            output = draw(&mut app, &ctx, 560.0, vec![]);
+        }
+        visible_label(&output, "f060");
+    }
+
+    #[test]
+    fn map_hides_nested_hidden_files_and_finds_nested_matches() {
+        let ctx = themed();
+        let mut app = app_with(vec![folder(
+            "outer",
+            vec![file("plain.txt", 60), file(".secret", 40)],
+        )]);
+        let output = draw(&mut app, &ctx, 900.0, vec![]);
+        visible_label(&output, ".secret");
+        app.show_hidden = false;
+        let output = draw(&mut app, &ctx, 900.0, vec![]);
+        visible_label(&output, "plain.txt");
+        assert!(find_visible_label(&output, ".secret").is_none());
+        app.search_query = "plain".into();
+        let output = draw(&mut app, &ctx, 900.0, vec![]);
+        visible_label(&output, "plain.txt");
+        assert!(find_visible_label(&output, "outer").is_none());
+        app.mode = View::List;
+        let output = draw(&mut app, &ctx, 900.0, vec![]);
+        visible_label(&output, "plain.txt  ·  outer");
+    }
+
+    #[test]
+    fn escape_clears_the_filter_only_from_its_own_field() {
+        let ctx = themed();
+        let mut app = app_with(vec![file("abc.txt", 5)]);
+        app.search_query = "abc".into();
+        app.path_input = "/percorso".into();
+        let output = draw(&mut app, &ctx, 900.0, vec![]);
+        let path = visible_label(&output, "/percorso");
+        click(&mut app, &ctx, 900.0, path);
+        assert!(app.focused.is_some());
+        draw(
+            &mut app,
+            &ctx,
+            900.0,
+            vec![key(Key::Escape, Modifiers::NONE)],
+        );
+        assert_eq!(app.search_query, "abc");
+        ctx.memory_mut(|memory| memory.request_focus(search_id()));
+        draw(&mut app, &ctx, 900.0, vec![]);
+        draw(
+            &mut app,
+            &ctx,
+            900.0,
+            vec![key(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(app.search_query.is_empty());
+    }
+
+    #[test]
+    fn refreshing_the_same_folder_keeps_the_open_one() {
+        let ctx = themed();
+        let temp = tempfile::tempdir().unwrap();
+        let sub = temp.path().join("sub");
+        std::fs::create_dir_all(sub.join("inner")).unwrap();
+        std::fs::write(sub.join("inner/a.txt"), b"1234").unwrap();
+        let mut app = SpaceFileMap::default();
+        let scan = |app: &mut SpaceFileMap| {
+            app.start_scan(temp.path().to_path_buf());
+            app.scan_workers.pop().unwrap().join().unwrap();
+            draw(app, &ctx, 900.0, vec![]);
+        };
+        scan(&mut app);
+        app.navigate(vec![0]);
+        app.navigate(vec![0, 0]);
+        std::fs::write(temp.path().join("bigger.bin"), vec![1; 5000]).unwrap();
+        scan(&mut app);
+        assert_eq!(
+            (open_name(&app), app.current.clone()),
+            ("inner", vec![1, 0])
+        );
+        std::fs::remove_dir_all(sub.join("inner")).unwrap();
+        scan(&mut app);
+        assert_eq!(open_name(&app), "sub");
+    }
+
+    #[test]
+    fn finished_deletion_updates_the_tree_and_reports_the_reason_of_failures() {
+        let mut app = app_with(vec![
+            file("a", 30),
+            folder("B", vec![file("b", 20)]),
+            file("c", 10),
+        ]);
+        app.navigate(vec![1]);
+        let trashing = |app: &SpaceFileMap, results_id| Trashing {
+            result: mpsc::channel().1,
+            items: vec![app.info_at(&[0]).unwrap(), app.info_at(&[2]).unwrap()],
+            names: vec![vec!["a".into()], vec!["c".into()]],
+            root_path: app.root_path.clone(),
+            results_id,
+        };
+        let job = trashing(&app, app.results_id);
+        app.finish_trash(job, vec![Ok(()), Err("permesso negato".into())]);
+        assert_eq!(app.root.as_ref().unwrap().size, 30);
+        assert_eq!(open_name(&app), "B");
+        let error = app.error.take().unwrap().render(Language::It);
+        assert!(error.contains("permesso negato"), "{error}");
+
+        // Un'analisi conclusa nel frattempo: gli indici salvati non valgono più.
+        let mut app = app_with(vec![file("a", 30), file("b", 20), file("c", 10)]);
+        let job = trashing(&app, app.results_id);
+        app.results_id += 1;
+        app.root = Some(folder("root", vec![file("new", 90), file("c", 10)]));
+        app.finish_trash(job, vec![Ok(()), Ok(())]);
+        let root = app.root.as_ref().unwrap();
+        assert_eq!((root.children().len(), root.size), (1, 90));
+    }
+
+    #[test]
+    fn confirmation_moves_the_item_to_the_trash_in_background() {
+        let ctx = themed();
+        let temp = tempfile::tempdir().unwrap();
+        let name = "spacefilemap_test_confirm.tmp";
+        std::fs::write(temp.path().join(name), b"test trash content").unwrap();
+        let mut app = SpaceFileMap {
+            root_path: temp.path().to_path_buf(),
+            ..app_with(vec![file(name, 18)])
+        };
+        app.select_all();
+        let targets = app.trash_targets();
+        app.request_delete(targets);
+        draw(&mut app, &ctx, 560.0, vec![]);
+        let output = draw(&mut app, &ctx, 560.0, vec![]);
+        visible_label(&output, name);
+        let confirm = visible_label(&output, "Sposta nel Cestino");
+        click(&mut app, &ctx, 560.0, confirm);
+        for _ in 0..500 {
+            if app.trashing.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+            draw(&mut app, &ctx, 560.0, vec![]);
+        }
+        assert!(app.error.is_none());
+        assert!(!temp.path().join(name).exists());
+        assert!(app.root.as_ref().unwrap().children().is_empty());
+    }
+
+    #[test]
+    fn large_selections_stay_responsive() {
+        let count = 50_000;
+        let mut app = app_with(
+            (0..count)
+                .map(|i| file(&format!("f{i}"), count - i))
+                .collect(),
+        );
+        app.select_all();
+        let start = Instant::now();
+        assert_eq!(app.multi_roots().len() as u64, count);
+        assert_eq!(app.trash_targets().len() as u64, count);
+        // Prima il confronto era quadratico: minuti, non frazioni di secondo.
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -2230,7 +2841,7 @@ mod tests {
         assert!(app.busy);
         app.scan_workers.pop().unwrap().join().unwrap();
         draw(&mut app, &ctx, width, vec![]);
-        assert_eq!(app.root_path, desktop.canonicalize().unwrap());
+        assert_eq!(app.root_path, canonical_path(&desktop).unwrap());
         assert_eq!(app.root.as_ref().unwrap().file_count(), 1);
     }
 

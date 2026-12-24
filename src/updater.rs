@@ -216,7 +216,7 @@ fn verify_download(
     if left != 0 || actual != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Dimensione o SHA-256 non corrispondente",
+            "Size or SHA-256 mismatch",
         ));
     }
     Ok(())
