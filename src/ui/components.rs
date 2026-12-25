@@ -129,7 +129,10 @@ pub fn tile_text(
     let width = bounds.right() - pos.x - 4.0;
     let galley = line_galley(&p, text, font.clone(), color, width);
     let position = align.anchor_size(pos, galley.size()).min;
-    let shadow = line_galley(&p, text, font, Color32::from_black_alpha(180), width);
-    p.galley(position + Vec2::new(0.0, 1.0), shadow, Color32::BLACK);
+    // L'ombra aiuta solo il testo chiaro.
+    if color != Color32::BLACK {
+        let shadow = line_galley(&p, text, font, Color32::from_black_alpha(180), width);
+        p.galley(position + Vec2::new(0.0, 1.0), shadow, Color32::BLACK);
+    }
     p.galley(position, galley, color);
 }

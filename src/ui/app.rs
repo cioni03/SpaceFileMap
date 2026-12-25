@@ -15,8 +15,8 @@ use crate::{
         theme::{sb, ACCENT, ACCENT_2, BG, CARD, CONTROL_H, DIM, PANEL, RED, STROKE, TEXT},
         updates::{background, Updates},
         views::{
-            draw_composition, draw_details, draw_list, draw_map, draw_top_items, info_for,
-            sort_items, FrameOutput, ViewOpts,
+            draw_composition, draw_details, draw_folder_summary, draw_list, draw_map,
+            draw_top_items, info_for, sort_items, FrameOutput, ViewOpts,
         },
     },
     updater::APP_VERSION,
@@ -40,6 +40,8 @@ use std::{
 const SIDEBAR_MIN_WIDTH: f32 = 1030.0;
 const MAX_HISTORY: usize = 100;
 const NAV_FADE_SECS: f32 = 0.18;
+/// Poco più del tempo che egui concede per un doppio clic.
+const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 
 /// Cornice dei popup: più margine interno e più spazio tra gli elementi.
 fn modal_frame(ctx: &egui::Context) -> Frame {
@@ -113,7 +115,6 @@ pub struct SpaceFileMap {
     pub path_input: String,
     pub mode: View,
     pub status: Text,
-    pub hover: Option<Info>,
     pub selected: Option<Info>,
     pub progress_count: usize,
     pub progress_path: String,
@@ -147,6 +148,8 @@ pub struct SpaceFileMap {
     pub search_query: String,
     show_inspector: bool,
     inspector_tab: InspectorTab,
+    /// Selezione appena fatta nel riepilogo: i dettagli attendono un eventuale doppio clic.
+    summary_pick: Option<Instant>,
     results_id: u64,
     scan_workers: Vec<thread::JoinHandle<()>>,
     settings: Settings,
@@ -171,7 +174,6 @@ impl SpaceFileMap {
             path_input: home.display().to_string(),
             mode: View::Map,
             status: "welcome.startHint".into(),
-            hover: None,
             selected: None,
             progress_count: 0,
             progress_path: String::new(),
@@ -204,6 +206,7 @@ impl SpaceFileMap {
             search_query: String::new(),
             show_inspector: true,
             inspector_tab: InspectorTab::default(),
+            summary_pick: None,
             results_id: 0,
             scan_workers: Vec::new(),
             settings,
@@ -362,7 +365,6 @@ impl SpaceFileMap {
     fn set_current(&mut self, path: Vec<usize>) {
         self.current = path;
         self.selected = None;
-        self.hover = None;
         self.search_query.clear();
         self.multi.clear();
         self.nav_at = Some(Instant::now());
@@ -422,7 +424,6 @@ impl SpaceFileMap {
     fn restore_place(&mut self, place: Option<Place>) {
         self.revision += 1;
         self.multi.clear();
-        self.hover = None;
         self.selected = None;
         self.current.clear();
         self.back.clear();
@@ -901,6 +902,9 @@ impl SpaceFileMap {
         };
         let node = node_at(root, &self.current);
         let mut jump = None;
+        let mut history = None;
+        let can_go = [&self.back, &self.forward]
+            .map(|paths| paths.iter().any(|path| self.valid_folder(path)));
         let mut disk_usage = self.settings.disk_usage;
         egui::TopBottomPanel::top("results_toolbar")
             .default_height(90.0)
@@ -911,6 +915,32 @@ impl SpaceFileMap {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    for (forward, icon, hint) in [
+                        (false, "‹", "dashboard.backHint"),
+                        (true, "›", "dashboard.forwardHint"),
+                    ] {
+                        // Senza margini interni, per lasciare più spazio al percorso.
+                        let resp = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().button_padding.x = 0.0;
+                                ui.add_enabled(
+                                    can_go[usize::from(forward)],
+                                    Button::new(icon).min_size(Vec2::splat(CONTROL_H)),
+                                )
+                            })
+                            .inner
+                            .on_hover_text(lang.t(hint));
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                can_go[usize::from(forward)],
+                                lang.t(hint),
+                            )
+                        });
+                        if resp.clicked() {
+                            history = Some(forward);
+                        }
+                    }
                     if ui
                         .add_enabled(
                             !self.current.is_empty(),
@@ -1059,6 +1089,11 @@ impl SpaceFileMap {
         }
         if let Some(k) = jump {
             self.navigate(self.current[..k].to_vec());
+        }
+        match history {
+            Some(true) => self.go_forward(),
+            Some(false) => self.go_back(),
+            None => {}
         }
     }
 
@@ -1350,8 +1385,19 @@ impl SpaceFileMap {
             });
     }
 
-    fn draw_inspector(&mut self, ui: &mut egui::Ui, wide: bool, out: &mut FrameOutput) {
+    fn draw_inspector(&mut self, ui: &mut egui::Ui, out: &mut FrameOutput) {
         let lang = self.settings.language;
+        if let Some(at) = self.summary_pick {
+            let elapsed = at.elapsed();
+            if elapsed < DOUBLE_CLICK {
+                ui.ctx().request_repaint_after(DOUBLE_CLICK - elapsed);
+            } else if !egui::Popup::is_any_open(ui.ctx()) {
+                self.summary_pick = None;
+                if self.selected.is_some() {
+                    self.inspector_tab = InspectorTab::Details;
+                }
+            }
+        }
         let root = self.root.as_ref().unwrap();
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
@@ -1367,33 +1413,53 @@ impl SpaceFileMap {
                     .clicked()
                 {
                     self.inspector_tab = tab;
+                    self.summary_pick = None;
                 }
             }
         });
         ui.add_space(8.0);
+        let node = node_at(root, &self.current);
+        let selected = self.selected.as_ref();
+        let types = |ui: &mut egui::Ui| {
+            card(ui, lang.t("inspector.typesHeading"), |ui| {
+                draw_composition(ui, node)
+            });
+        };
+        let top = |ui: &mut egui::Ui, limit: usize, out: &mut FrameOutput| {
+            card(ui, lang.t("inspector.topHeading"), |ui| {
+                draw_top_items(
+                    ui,
+                    &self.root_path,
+                    root,
+                    &self.current,
+                    selected.map(|info| info.idx.as_slice()),
+                    self.show_hidden,
+                    limit,
+                    out,
+                );
+            });
+        };
         ScrollArea::vertical()
             .id_salt(("inspector", self.inspector_tab as u8))
             .auto_shrink([false, false])
             .show(ui, |ui| match self.inspector_tab {
-                InspectorTab::Details => card(ui, lang.t("inspector.itemHeading"), |ui| {
-                    let preview = if wide { self.hover.as_ref() } else { None };
-                    let info = self.selected.as_ref().or(preview);
-                    draw_details(ui, info, self.selected.is_some(), out);
-                }),
-                InspectorTab::Composition => card(ui, lang.t("inspector.typesHeading"), |ui| {
-                    draw_composition(ui, node_at(root, &self.current));
-                }),
-                InspectorTab::TopItems => card(ui, lang.t("inspector.topHeading"), |ui| {
-                    draw_top_items(
-                        ui,
-                        &self.root_path,
-                        root,
-                        &self.current,
-                        self.selected.as_ref().map(|info| info.idx.as_slice()),
-                        self.show_hidden,
-                        out,
-                    );
-                }),
+                InspectorTab::Details => {
+                    if let Some(info) = selected.filter(|_| self.summary_pick.is_none()) {
+                        card(ui, lang.t("inspector.itemHeading"), |ui| {
+                            draw_details(ui, info, out);
+                        });
+                    } else {
+                        card(ui, lang.t("inspector.folderHeading"), |ui| {
+                            draw_folder_summary(ui, node);
+                        });
+                        ui.add_space(8.0);
+                        types(ui);
+                        ui.add_space(8.0);
+                        top(ui, 5, out);
+                    }
+                }
+                InspectorTab::Composition => types(ui),
+                InspectorTab::TopItems => top(ui, 7, out),
             });
     }
 
@@ -1743,7 +1809,8 @@ impl SpaceFileMap {
                 self.move_selection(step);
             }
         }
-        if consume(Modifiers::NONE, Key::Enter) {
+        // Un controllo attivo gestisce Invio da sé.
+        if focused.is_none() && consume(Modifiers::NONE, Key::Enter) {
             if let Some(info) = self.selected.clone() {
                 if info.dir {
                     self.navigate(info.idx);
@@ -1863,9 +1930,10 @@ impl eframe::App for SpaceFileMap {
                         .fill(PANEL)
                         .inner_margin(Margin::symmetric(12, 10)),
                 )
-                .show(ctx, |ui| self.draw_inspector(ui, true, &mut out));
+                .show(ctx, |ui| self.draw_inspector(ui, &mut out));
         }
 
+        let mut from_summary = out.selected.is_some();
         egui::CentralPanel::default()
             .frame(Frame::default().fill(BG).inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
@@ -1894,7 +1962,8 @@ impl eframe::App for SpaceFileMap {
                     ui.add_space(10.0);
                 }
                 if self.root.is_some() && !wide && self.show_inspector {
-                    self.draw_inspector(ui, false, &mut out);
+                    self.draw_inspector(ui, &mut out);
+                    from_summary = out.selected.is_some();
                 } else if let Some(root) = self.root.as_ref() {
                     let opts = ViewOpts {
                         show_hidden: self.show_hidden,
@@ -1951,10 +2020,17 @@ impl eframe::App for SpaceFileMap {
                 }
             });
 
-        self.hover = out.hover;
+        if out.deselect {
+            self.selected = None;
+        }
         if let Some(info) = out.selected {
             self.selected = Some(info);
-            self.inspector_tab = InspectorTab::Details;
+            if from_summary {
+                self.summary_pick = Some(Instant::now());
+            } else {
+                self.summary_pick = None;
+                self.inspector_tab = InspectorTab::Details;
+            }
         }
         if out.show_list {
             self.mode = View::List;
@@ -2279,6 +2355,121 @@ mod tests {
         app.navigate(vec![0]);
         app.refresh_visible();
         assert_eq!(app.visible.items, vec![vec![0, 0]]);
+    }
+
+    #[test]
+    fn folders_are_selected_with_a_click_and_opened_with_a_double_click() {
+        for mode in [View::Map, View::List] {
+            let ctx = themed();
+            let mut app = app_with(vec![folder("Cartella", vec![file("dentro.txt", 100)])]);
+            app.mode = mode;
+            let output = draw(&mut app, &ctx, 1180.0, vec![]);
+            let pos = visible_label(&output, "Cartella");
+            click(&mut app, &ctx, 1180.0, pos);
+            assert_eq!(app.selected.as_ref().unwrap().idx, vec![0]);
+            assert!(app.current.is_empty(), "un clic non entra nella cartella");
+            click(&mut app, &ctx, 1180.0, pos);
+            assert_eq!(app.current, vec![0]);
+        }
+    }
+
+    #[test]
+    fn map_folders_show_their_size() {
+        let ctx = themed();
+        let mut app = app_with(vec![
+            folder("Cartella", vec![file("dentro.txt", 2048)]),
+            file("altro.txt", 1024),
+        ]);
+        let output = draw(&mut app, &ctx, 1180.0, vec![]);
+        visible_label(&output, "Cartella");
+        visible_label(&output, "2,0 KB");
+    }
+
+    #[test]
+    fn every_interface_symbol_exists_in_the_bundled_fonts() {
+        let ctx = themed();
+        let _ = ctx.run(Default::default(), |_| {});
+        let texts = [
+            include_str!("../../locales/it.json"),
+            include_str!("../../locales/en.json"),
+            include_str!("../../locales/fr.json"),
+            include_str!("../../locales/es.json"),
+            include_str!("../../locales/de.json"),
+            "‹›↑↓×—…·",
+        ];
+        let font = egui::FontId::proportional(12.0);
+        let missing: BTreeSet<char> = texts
+            .iter()
+            .flat_map(|text| text.chars())
+            .filter(|c| !c.is_whitespace())
+            .filter(|&c| !ctx.fonts(|fonts| fonts.has_glyph(&font, c)))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn toolbar_buttons_follow_the_history() {
+        let ctx = themed();
+        let width = 560.0;
+        let mut app = app_with(vec![folder("Cartella", vec![file("dentro.txt", 100)])]);
+        app.navigate(vec![0]);
+        let output = draw(&mut app, &ctx, width, vec![]);
+        let (back, forward) = (visible_label(&output, "‹"), visible_label(&output, "›"));
+        click(&mut app, &ctx, width, forward);
+        assert_eq!(app.current, vec![0], "niente da ripristinare");
+        click(&mut app, &ctx, width, back);
+        assert!(app.current.is_empty());
+        click(&mut app, &ctx, width, forward);
+        assert_eq!(app.current, vec![0]);
+    }
+
+    #[test]
+    fn summary_describes_the_open_folder_and_its_items_can_be_opened() {
+        let ctx = themed();
+        let width = 560.0;
+        let mut app = app_with(vec![folder("Cartella", vec![file("dentro.txt", 100)])]);
+        app.show_inspector = true;
+        let output = draw_sized(&mut app, &ctx, Vec2::new(width, 760.0), vec![]);
+        for label in [
+            "CARTELLA APERTA",
+            "SPAZIO PER TIPO",
+            "PIÙ PESANTI IN QUESTA CARTELLA",
+        ] {
+            visible_label(&output, label);
+        }
+        let item = visible_label(&output, "Cartella");
+        let pointer = |app: &mut SpaceFileMap, pressed| {
+            draw_sized(
+                app,
+                &ctx,
+                Vec2::new(width, 760.0),
+                vec![
+                    egui::Event::PointerMoved(item),
+                    egui::Event::PointerButton {
+                        pos: item,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+        pointer(&mut app, true);
+        pointer(&mut app, false);
+        assert!(app.selected.is_some());
+        // Passato il tempo del doppio clic compaiono i dettagli.
+        app.summary_pick = Instant::now().checked_sub(DOUBLE_CLICK);
+        let output = draw_sized(&mut app, &ctx, Vec2::new(width, 760.0), vec![]);
+        visible_label(&output, "ELEMENTO");
+        app.selected = None;
+        draw_sized(&mut app, &ctx, Vec2::new(width, 760.0), vec![]);
+
+        pointer(&mut app, true);
+        pointer(&mut app, false);
+        // Il primo clic di una nuova coppia, poi il secondo sullo stesso elemento.
+        pointer(&mut app, true);
+        pointer(&mut app, false);
+        assert_eq!(app.current, vec![0]);
     }
 
     #[test]
@@ -2617,7 +2808,7 @@ mod tests {
             let summary_on_right = visible_label(&output, "Dettagli").x > width * 0.5;
             assert_eq!(summary_on_right, width >= SIDEBAR_MIN_WIDTH);
 
-            let up = visible_label(&output, "‹  Su");
+            let up = visible_label(&output, "↑  Su");
             click(&mut app, &ctx, width, up);
             assert!(app.current.is_empty());
             assert!(app.selected.is_none());
@@ -2670,13 +2861,15 @@ mod tests {
         }
         app.root = Some(node);
         app.current = vec![0; 5];
+        // Il riepilogo ripete il nome della cartella aperta: qui conta solo il percorso.
+        app.show_inspector = false;
 
         let width = 560.0;
         let output = draw(&mut app, &ctx, width, vec![]);
         let current = visible_label(&output, "Destinazione");
         assert!(visible_label(&output, "Archivi annuali").x < current.x);
         assert!(find_visible_label(&output, "Radice").is_none());
-        visible_label(&output, "‹  Su");
+        visible_label(&output, "↑  Su");
 
         draw(
             &mut app,

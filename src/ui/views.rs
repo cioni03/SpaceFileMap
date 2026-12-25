@@ -5,7 +5,7 @@ use crate::{
     platform::{copy_file_to_clipboard, reveal_in_file_manager, PASTE_KEY, REVEAL_KEY},
     treemap::squarify,
     ui::{
-        components::{cell_text, paint_folder_icon, tile_text},
+        components::{cell_text, line_galley, paint_folder_icon, tile_text},
         theme::{sb, CONTROL_H, DIM, HOVER_ROW, MAP_BG, PANEL, RED, STROKE, TEXT},
     },
 };
@@ -20,13 +20,13 @@ use std::{
 
 #[derive(Default)]
 pub struct FrameOutput {
-    pub hover: Option<Info>,
     pub selected: Option<Info>,
     pub action: Option<Action>,
     pub copy: Option<String>,
     pub status: Option<Text>,
     pub delete: Option<Info>,
     pub show_list: bool,
+    pub deselect: bool,
     /// Elemento da aggiungere o togliere dalla selezione multipla (Cmd/Ctrl+clic).
     pub toggle: Option<Vec<usize>>,
 }
@@ -48,7 +48,6 @@ pub struct MapCtx<'a> {
     pub lang: Language,
     pub root_path: &'a Path,
     pub root: &'a Node,
-    pub hover: &'a mut Option<Info>,
     pub selected: &'a mut Option<Info>,
     pub active_selection: Option<&'a [usize]>,
     pub action: &'a mut Option<Action>,
@@ -147,6 +146,24 @@ pub fn item_context_menu(
     });
 }
 
+/// Testo chiaro o scuro, secondo quale si legge meglio sul riempimento (almeno 4,5:1).
+fn ink(fill: Color32) -> Color32 {
+    let [r, g, b, _] = egui::Rgba::from(fill).to_array();
+    if 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Colore opaco di un riquadro. Le cartelle sono più scure, così il testo resta
+/// chiaro a ogni livello.
+fn tile_color(cat: Cat, depth: u32) -> Color32 {
+    let base = if cat == Cat::Folder { 0.8 } else { 1.0 };
+    let fade = (1.0 - 0.07 * depth as f32).max(0.62);
+    MAP_BG.blend(cat.color().gamma_multiply(base * fade))
+}
+
 const CLUSTER_INDEX: usize = usize::MAX;
 
 #[allow(clippy::too_many_arguments)]
@@ -219,7 +236,6 @@ pub fn draw_map(
         lang,
         root_path,
         root,
-        hover: &mut out.hover,
         selected: &mut out.selected,
         active_selection: selected,
         action: &mut out.action,
@@ -291,7 +307,7 @@ fn draw_cluster_tile(
             tile.min + Vec2::new(6.0, 4.0),
             Align2::LEFT_TOP,
             &lang.plural("map.clusterLabel", count as u64),
-            FontId::proportional(11.0),
+            FontId::proportional(12.0),
             Color32::WHITE,
         );
     }
@@ -299,15 +315,15 @@ fn draw_cluster_tile(
         tile_text(
             ctx.ui.painter(),
             tile,
-            tile.min + Vec2::new(6.0, 19.0),
+            tile.min + Vec2::new(6.0, 20.0),
             Align2::LEFT_TOP,
             &format!(
                 "{} · {}%",
                 lang.size(cluster_size),
                 lang.decimal(pct as f64)
             ),
-            FontId::proportional(10.0),
-            Color32::from_white_alpha(200),
+            FontId::proportional(12.0),
+            Color32::WHITE,
         );
     }
     resp.clicked()
@@ -364,10 +380,8 @@ pub fn draw_tile(
     let id = Id::new(("tile", &path));
     let is_multi = ctx.opts.multi.contains(&path);
     let is_selected = ctx.active_selection == Some(path.as_slice()) || is_multi;
-    let mut color = child.cat.color();
-    if depth > 0 {
-        color = color.gamma_multiply((1.0 - 0.07 * depth as f32).max(0.62));
-    }
+    let color = tile_color(child.cat, depth);
+    let text_color = ink(color);
 
     let kids: Vec<(usize, u64)> = child
         .children()
@@ -382,7 +396,7 @@ pub fn draw_tile(
     let full_path = path_at(ctx.root_path, ctx.root, &path);
 
     if can_subdivide {
-        let strip_h = if tile.height() > 56.0 { 17.0 } else { 15.0 };
+        let strip_h = if tile.height() > 56.0 { 19.0 } else { 17.0 };
         let strip = Rect::from_min_max(tile.min, Pos2::new(tile.max.x, tile.min.y + strip_h));
         let content =
             Rect::from_min_max(Pos2::new(tile.min.x, tile.min.y + strip_h + 1.0), tile.max);
@@ -391,19 +405,9 @@ pub fn draw_tile(
         ctx.ui
             .painter()
             .rect_filled(tile, 3.5f32, color.gamma_multiply(0.34));
-        ctx.ui
-            .painter()
-            .rect_filled(strip, 3.5f32, color.gamma_multiply(0.95));
-        if resp.hovered() || resp.has_focus() || is_selected {
-            ctx.ui.painter().rect_stroke(
-                tile,
-                3.5,
-                Stroke::new(1.4_f32, Color32::WHITE),
-                StrokeKind::Inside,
-            );
-        }
+        ctx.ui.painter().rect_filled(strip, 3.5f32, color);
+        let outlined = resp.hovered() || resp.has_focus() || is_selected;
         if resp.hovered() {
-            *ctx.hover = Some(info_for(ctx.root_path, ctx.root, pct, &path));
             resp.clone().on_hover_cursor(CursorIcon::PointingHand);
             resp.clone()
                 .on_hover_text(tile_tooltip(lang, child, pct, ctx.root.size, &full_path));
@@ -413,7 +417,7 @@ pub fn draw_tile(
         } else if resp.clicked() || resp.secondary_clicked() {
             *ctx.selected = Some(info_for(ctx.root_path, ctx.root, pct, &path));
         }
-        if resp.clicked() && !multi_click(&resp) {
+        if !multi_click(&resp) && should_open(&resp, is_selected) {
             *ctx.action = Some(Action::Navigate(path.clone()));
         }
         item_context_menu(
@@ -429,14 +433,33 @@ pub fn draw_tile(
         );
 
         if strip.width() > 34.0 {
+            // La dimensione compare solo se al nome resta abbastanza spazio.
+            let font = FontId::proportional(12.0);
+            let p = ctx.ui.painter();
+            let size = line_galley(
+                p,
+                &lang.size(child.size),
+                font.clone(),
+                text_color,
+                f32::INFINITY,
+            );
+            let mut name = strip;
+            if strip.width() - size.size().x > 80.0 {
+                let pos = Pos2::new(
+                    strip.right() - size.size().x - 6.0,
+                    strip.center().y - size.size().y * 0.5,
+                );
+                name.max.x = pos.x - 4.0;
+                p.galley(pos, size, text_color);
+            }
             tile_text(
-                ctx.ui.painter(),
-                strip,
-                strip.min + Vec2::new(6.0, strip_h * 0.5),
+                p,
+                name,
+                name.min + Vec2::new(6.0, strip_h * 0.5),
                 Align2::LEFT_CENTER,
                 &child.name,
-                FontId::proportional(11.0),
-                Color32::WHITE,
+                font,
+                text_color,
             );
         }
         for (grand_idx, seg) in squarify(content, &kids) {
@@ -445,10 +468,24 @@ pub fn draw_tile(
             let grandchild = &child.children()[grand_idx];
             draw_tile(ctx, child.size, grandchild, seg.shrink(0.7), sub, depth + 1);
         }
+        // Dopo il contenuto, che altrimenti coprirebbe il bordo.
+        if outlined {
+            ctx.ui.painter().rect_stroke(
+                tile,
+                3.5,
+                Stroke::new(if is_selected { 2.0_f32 } else { 1.4 }, Color32::WHITE),
+                StrokeKind::Inside,
+            );
+        }
     } else {
         let resp = ctx.ui.interact(tile, id, Sense::click());
         let fill = if resp.hovered() {
-            color.gamma_multiply(1.28)
+            // Schiarisce meno sotto il testo bianco, per non perdere contrasto.
+            color.gamma_multiply(if text_color == Color32::WHITE {
+                1.12
+            } else {
+                1.28
+            })
         } else {
             color
         };
@@ -462,7 +499,6 @@ pub fn draw_tile(
             );
         }
         if resp.hovered() {
-            *ctx.hover = Some(info_for(ctx.root_path, ctx.root, pct, &path));
             resp.clone().on_hover_cursor(CursorIcon::PointingHand);
             resp.clone()
                 .on_hover_text(tile_tooltip(lang, child, pct, ctx.root.size, &full_path));
@@ -473,12 +509,12 @@ pub fn draw_tile(
         } else if resp.clicked() || resp.secondary_clicked() {
             *ctx.selected = Some(info_for(ctx.root_path, ctx.root, pct, &path));
         }
-        if !toggled {
-            if resp.clicked() && child.is_dir() {
-                *ctx.action = Some(Action::Navigate(path.clone()));
-            } else if !child.is_dir() && should_open_file(&resp, is_selected) {
-                *ctx.action = Some(Action::OpenFile(full_path));
-            }
+        if !toggled && should_open(&resp, is_selected) {
+            *ctx.action = Some(if child.is_dir() {
+                Action::Navigate(path.clone())
+            } else {
+                Action::OpenFile(full_path)
+            });
         }
         item_context_menu(
             lang,
@@ -499,25 +535,25 @@ pub fn draw_tile(
                 tile.min + Vec2::new(6.0, 5.0),
                 Align2::LEFT_TOP,
                 &child.name,
-                FontId::proportional(11.0),
-                Color32::WHITE,
+                FontId::proportional(12.0),
+                text_color,
             );
         }
         if tile.width() > 60.0 && tile.height() > 42.0 {
             tile_text(
                 ctx.ui.painter(),
                 tile,
-                tile.min + Vec2::new(6.0, 20.0),
+                tile.min + Vec2::new(6.0, 21.0),
                 Align2::LEFT_TOP,
                 &format!("{} · {}%", lang.size(child.size), lang.decimal(pct as f64)),
-                FontId::proportional(10.0),
-                Color32::from_white_alpha(215),
+                FontId::proportional(12.0),
+                text_color,
             );
         }
     }
 }
 
-fn should_open_file(resp: &egui::Response, already_selected: bool) -> bool {
+fn should_open(resp: &egui::Response, already_selected: bool) -> bool {
     // egui counts consecutive clicks even when they land on different widgets.
     (already_selected && (resp.double_clicked() || resp.triple_clicked()))
         || (resp.clicked()
@@ -826,7 +862,6 @@ pub fn draw_list(
                     resp.clone()
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(&child.name);
-                    out.hover = Some(info_for(root_path, root, pct as f32, v));
                 }
                 let toggled = multi_click(&resp);
                 if toggled {
@@ -834,12 +869,12 @@ pub fn draw_list(
                 } else if resp.clicked() || resp.secondary_clicked() {
                     out.selected = Some(info_for(root_path, root, pct as f32, v));
                 }
-                if !toggled {
-                    if resp.clicked() && child.is_dir() {
-                        out.action = Some(Action::Navigate(v.clone()));
-                    } else if !child.is_dir() && should_open_file(&resp, is_selected) {
-                        out.action = Some(Action::OpenFile(path_at(root_path, root, v)));
-                    }
+                if !toggled && should_open(&resp, is_selected) {
+                    out.action = Some(if child.is_dir() {
+                        Action::Navigate(v.clone())
+                    } else {
+                        Action::OpenFile(path_at(root_path, root, v))
+                    });
                 }
                 item_context_menu(
                     lang,
@@ -916,6 +951,7 @@ pub fn draw_composition(ui: &mut egui::Ui, node: &Node) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_top_items(
     ui: &mut egui::Ui,
     root_path: &Path,
@@ -923,6 +959,7 @@ pub fn draw_top_items(
     base: &[usize],
     selected: Option<&[usize]>,
     show_hidden: bool,
+    limit: usize,
     out: &mut FrameOutput,
 ) {
     let lang = language(ui.ctx());
@@ -935,7 +972,7 @@ pub fn draw_top_items(
         .iter()
         .enumerate()
         .filter(|(_, child)| is_visible(&child.name, "", show_hidden))
-        .take(7);
+        .take(limit);
     for (i, child) in largest {
         let pct = if node.size > 0 {
             child.size as f32 * 100.0 / node.size as f32
@@ -949,9 +986,12 @@ pub fn draw_top_items(
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::NONE),
         );
+        let mut idx = base.to_vec();
+        idx.push(i);
+        let is_selected = selected == Some(idx.as_slice());
         let r = resp.rect;
         let p = ui.painter();
-        if resp.hovered() {
+        if resp.hovered() || is_selected {
             p.rect_filled(r, 6.0f32, HOVER_ROW);
         }
         p.circle_filled(
@@ -977,21 +1017,20 @@ pub fn draw_top_items(
             FontId::proportional(11.5),
             DIM,
         );
-        let mut idx = base.to_vec();
-        idx.push(i);
         if resp.hovered() {
             resp.clone()
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(&child.name);
-            out.hover = Some(info_for(root_path, root, pct, &idx));
         }
         if resp.clicked() || resp.secondary_clicked() {
             out.selected = Some(info_for(root_path, root, pct, &idx));
         }
-        if resp.clicked() && child.is_dir() {
-            out.action = Some(Action::Navigate(idx.clone()));
-        } else if !child.is_dir() && should_open_file(&resp, selected == Some(idx.as_slice())) {
-            out.action = Some(Action::OpenFile(path_at(root_path, root, &idx)));
+        if should_open(&resp, is_selected) {
+            out.action = Some(if child.is_dir() {
+                Action::Navigate(idx.clone())
+            } else {
+                Action::OpenFile(path_at(root_path, root, &idx))
+            });
         }
         item_context_menu(
             lang,
@@ -1007,49 +1046,60 @@ pub fn draw_top_items(
     }
 }
 
-pub fn draw_details(
-    ui: &mut egui::Ui,
-    info: Option<&Info>,
-    interactive: bool,
-    out: &mut FrameOutput,
-) {
+/// Dati della cartella aperta, mostrati quando non c’è una selezione.
+pub fn draw_folder_summary(ui: &mut egui::Ui, node: &Node) {
     let lang = language(ui.ctx());
-    let Some(info) = info else {
-        ui.label(
-            RichText::new(lang.t("inspector.selectHint"))
-                .size(12.0)
-                .color(DIM),
-        );
-        return;
-    };
-    ui.add(Label::new(RichText::new(&info.name).font(sb(15.0))).truncate())
-        .on_hover_text(&info.name);
+    ui.add(Label::new(RichText::new(&node.name).font(sb(15.0))).truncate())
+        .on_hover_text(&node.name);
+    ui.label(RichText::new(lang.size(node.size)).font(sb(19.0)));
+    for text in [
+        format!(
+            "{}  ·  {}",
+            lang.plural("dashboard.files", node.file_count()),
+            lang.plural("dashboard.folders", node.dir_count().saturating_sub(1))
+        ),
+        lang.t("inspector.selectHint").to_owned(),
+    ] {
+        ui.label(RichText::new(text).size(12.0).color(DIM));
+    }
+}
+
+pub fn draw_details(ui: &mut egui::Ui, info: &Info, out: &mut FrameOutput) {
+    let lang = language(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            out.deselect |= ui
+                .button("×")
+                .on_hover_text(lang.t("multi.clear"))
+                .clicked();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(RichText::new(&info.name).font(sb(15.0))).truncate())
+                    .on_hover_text(&info.name);
+            });
+        });
+    });
     ui.label(RichText::new(lang.size(info.size)).font(sb(19.0)));
     ui.label(
-        RichText::new(format!(
-            "{} · {} · {}%",
-            lang.t(if info.dir {
-                "inspector.folder"
-            } else {
-                "inspector.file"
-            }),
-            lang.t(info.cat.label_key()),
-            lang.decimal(info.pct as f64)
-        ))
+        RichText::new(if info.dir {
+            format!(
+                "{} · {}%",
+                lang.t("inspector.folder"),
+                lang.decimal(info.pct as f64)
+            )
+        } else {
+            format!(
+                "{} · {} · {}%",
+                lang.t("inspector.file"),
+                lang.t(info.cat.label_key()),
+                lang.decimal(info.pct as f64)
+            )
+        })
         .size(12.0)
         .color(DIM),
     );
     ui.add(Label::new(RichText::new(&info.path).size(12.0).color(DIM)).truncate())
         .on_hover_text(&info.path);
     ui.add_space(8.0);
-    if !interactive {
-        ui.label(
-            RichText::new(lang.t("inspector.actionsHint"))
-                .size(12.0)
-                .color(DIM),
-        );
-        return;
-    }
     let labels = [
         if info.dir {
             "actions.enter"
@@ -1105,5 +1155,29 @@ pub fn draw_details(
         Some(3) => out.copy = Some(info.path.clone()),
         Some(4) => out.delete = Some(info.clone()),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_text_is_readable_on_every_category_and_level() {
+        let luminance = |color: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(color).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for cat in CATS.into_iter().chain([Cat::Folder]) {
+            for depth in 0..=6 {
+                let fill = tile_color(cat, depth);
+                let (a, b) = (luminance(fill), luminance(ink(fill)));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "{} {depth}: {contrast}", cat.label_key());
+                if cat == Cat::Folder {
+                    assert_eq!(ink(fill), Color32::WHITE);
+                }
+            }
+        }
     }
 }
