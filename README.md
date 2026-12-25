@@ -20,7 +20,7 @@ No ads, no account. Scan data stays on your computer; the app checks GitHub for 
 
 ## 🪟 The map
 
-Pick a folder and SpaceFileMap draws a **map of tiles**: the bigger the file or folder, the bigger its tile. Subfolders appear inside their parent folders, so **a single glance shows you the whole hierarchy** — and exactly who is eating your disk.
+Start from a connected **disk** (with its free space), a **recently scanned folder**, or any folder you choose or drag in; click the logo to come back here without losing your results. SpaceFileMap then draws a **map of tiles**: the bigger the file or folder, the bigger its tile. Subfolders appear inside their parent folders, so **a single glance shows you the whole hierarchy** — and exactly who is eating your disk.
 
 Each color is a type of content: images in green, videos in purple, audio in amber, archives in coral, documents in blue, code & development files in cyan. Small files are automatically grouped into clean summary clusters to prevent map clutter.
 
@@ -39,7 +39,7 @@ Prefer numbers? Switch to the **List** view: every row has a **bar proportional 
 
 ## 📋 Always informed
 
-- **Riepilogo** is open by default and shows details and actions for the selected item. With nothing selected, it sums up the open folder: size, breakdown by file type (which is also the map’s color legend), and heaviest items. It opens beside the results on wide windows and as its own view on smaller windows.
+- **Riepilogo** is open by default and shows details and actions for the selected item. With nothing selected, it sums up the open folder: size, breakdown by file type (which is also the map’s color legend), and heaviest items. It opens beside the results on wide windows, where you can drag its edge to resize it, and as its own view on smaller windows.
 - The **stats bar** sums up total size, number of files and folders, and how long the scan took
 - High-performance **parallel multi-threaded scanning** (`Rayon`): scans hundreds of thousands of files in seconds with instantaneous cancellation at any time.
 

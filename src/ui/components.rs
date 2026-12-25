@@ -1,7 +1,9 @@
-use crate::ui::theme::{sb, ACCENT, BG, CARD, DIM, STROKE};
+use crate::ui::theme::{sb, ACCENT, BG, CARD, DIM, HOVER_ROW, RED, STROKE, TEXT};
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
+
+pub const PLACE_ROW_H: f32 = 44.0;
 
 pub fn logo(ui: &mut egui::Ui, size: f32) {
     let id = egui::Id::new("spacefilemap-logo");
@@ -78,6 +80,50 @@ pub fn paint_folder_icon(p: &egui::Painter, center: Pos2, color: Color32) {
     let tab = Rect::from_center_size(center + Vec2::new(-2.5, -2.0), Vec2::new(5.0, 2.2));
     p.rect_filled(tab, 1.0f32, color);
     p.rect_filled(body, 2.0f32, color);
+}
+
+/// Riga cliccabile a due livelli; `used` aggiunge una barra con la quota occupata.
+pub fn place_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    detail: &str,
+    used: Option<f32>,
+) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), PLACE_ROW_H);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        let label = format!("{title}, {detail}");
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, 6.0, HOVER_ROW);
+    }
+    let inner = rect.shrink2(Vec2::new(8.0, 4.0));
+    let line = |top: f32| {
+        Rect::from_min_size(
+            inner.min + Vec2::new(0.0, top),
+            Vec2::new(inner.width(), 16.0),
+        )
+    };
+    cell_text(p, line(0.0), false, title, sb(12.5), TEXT);
+    cell_text(
+        p,
+        line(16.0),
+        false,
+        detail,
+        FontId::proportional(11.5),
+        DIM,
+    );
+    if let Some(used) = used {
+        let bar = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - 3.0), inner.max);
+        p.rect_filled(bar, 1.5, STROKE);
+        let mut fill = bar;
+        fill.max.x = bar.left() + bar.width() * used.clamp(0.0, 1.0);
+        // Rosso quando resta meno del 10%.
+        p.rect_filled(fill, 1.5, if used > 0.9 { RED } else { ACCENT });
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn line_galley(

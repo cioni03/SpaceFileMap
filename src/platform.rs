@@ -231,6 +231,162 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// Volume mostrato nella schermata iniziale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disk {
+    pub name: String,
+    pub path: PathBuf,
+    pub total: u64,
+    pub free: u64,
+}
+
+/// Volumi in cui ha senso cercare spazio, dall'output di `mount` su macOS.
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_mounts(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| {
+            let start = line.find(" on /")? + 4;
+            let end = line.rfind(" (")?;
+            let path = line.get(start..end)?;
+            let options: Vec<&str> = line[end + 2..].trim_end_matches(')').split(", ").collect();
+            // Un volume Apple in sola lettura è quasi sempre l'immagine di un installer;
+            // un disco NTFS esterno invece lo è sempre e va mostrato.
+            let image = options.contains(&"read-only")
+                && matches!(options.first(), Some(&("apfs" | "hfs")));
+            let volume = path.starts_with("/Volumes/") && !options.contains(&"nobrowse") && !image;
+            (path == "/" || volume).then(|| PathBuf::from(path))
+        })
+        .collect()
+}
+
+/// Volumi in cui ha senso cercare spazio, da `/proc/mounts` su Linux.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn parse_linux_mounts(text: &str) -> Vec<PathBuf> {
+    const SYSTEM: [&str; 6] = ["/boot", "/snap", "/var", "/etc", "/usr", "/efi"];
+    const NETWORK: [&str; 5] = ["nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"];
+    let mut mounts: Vec<(&str, PathBuf)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (device, path, kind) = (fields.next()?, fields.next()?, fields.next()?);
+            // Il kernel scrive spazi e simili in ottale.
+            let path = path
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\");
+            let path = PathBuf::from(path);
+            let real = (device.starts_with("/dev/") && !device.starts_with("/dev/loop"))
+                || NETWORK.contains(&kind);
+            let system = SYSTEM.iter().any(|dir| path.starts_with(dir));
+            (path == Path::new("/") || (real && !system)).then_some((device, path))
+        })
+        .collect();
+    // Lo stesso dispositivo può comparire più volte (sottovolumi, bind mount).
+    mounts.sort_by_key(|(_, path)| path.components().count());
+    let mut devices = std::collections::HashSet::new();
+    mounts.retain(|(device, _)| devices.insert(*device));
+    mounts.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Righe `percorso<TAB>etichetta<TAB>totale<TAB>libero` prodotte su Windows.
+#[cfg(any(windows, test))]
+fn parse_windows_drives(text: &str) -> Vec<Disk> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.trim_end_matches('\r').split('\t');
+            let (root, label) = (fields.next()?, fields.next()?);
+            let total: u64 = fields.next()?.parse().ok()?;
+            let free: u64 = fields.next()?.parse().ok()?;
+            let letter = root.trim_end_matches('\\');
+            Some(Disk {
+                name: if label.is_empty() {
+                    letter.to_owned()
+                } else {
+                    format!("{label} ({letter})")
+                },
+                path: root.into(),
+                total,
+                free,
+            })
+            .filter(|disk| disk.total > 0)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn disk_name(path: &Path) -> String {
+    // Su macOS il disco di avvio compare in /Volumes come link a "/".
+    #[cfg(target_os = "macos")]
+    if path == Path::new("/") {
+        let startup = std::fs::read_dir("/Volumes")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| std::fs::read_link(entry.path()).is_ok_and(|to| to == path));
+        if let Some(entry) = startup {
+            return entry.file_name().to_string_lossy().into_owned();
+        }
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Dischi collegati con spazio totale e libero. Può richiedere qualche secondo.
+pub fn disks() -> Vec<Disk> {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let paths = Command::new("/sbin/mount")
+            .output()
+            .map(|output| parse_macos_mounts(&String::from_utf8_lossy(&output.stdout)))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "macos"))]
+        let paths = std::fs::read("/proc/mounts")
+            .map(|text| parse_linux_mounts(&String::from_utf8_lossy(&text)))
+            .unwrap_or_default();
+
+        // Un disco di rete irraggiungibile può bloccare `df`: non deve nascondere gli altri.
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (i, path) in paths.into_iter().enumerate() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let disk = disk_space(&path).map(|(total, free)| Disk {
+                    name: disk_name(&path),
+                    path,
+                    total,
+                    free,
+                });
+                let _ = tx.send((i, disk));
+            });
+        }
+        drop(tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut found = Vec::new();
+        while let Ok((i, disk)) =
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            found.extend(disk.map(|disk| (i, disk)));
+        }
+        found.sort_by_key(|(i, _)| *i);
+        found.into_iter().map(|(_, disk)| disk).collect()
+    }
+    #[cfg(windows)]
+    {
+        let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+            [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady } | ForEach-Object { \
+            \"$($_.Name)`t$($_.VolumeLabel)`t$($_.TotalSize)`t$($_.AvailableFreeSpace)\" }";
+        powershell(script, Path::new("."))
+            .output()
+            .map(|output| {
+                let text = String::from_utf8_lossy(&output.stdout);
+                parse_windows_drives(text.trim_start_matches('\u{feff}'))
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// Cartelle di sistema o personali la cui eliminazione può danneggiare il sistema.
 pub fn is_protected_path(path: &Path) -> bool {
     if path.parent().is_none() {
@@ -514,6 +670,61 @@ pub fn uninstall_context_menu() -> Result<(), Text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_volumes_exclude_system_mounts_and_disk_images() {
+        let text = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+devfs on /dev (devfs, local, nobrowse)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)
+/dev/disk3s3 on /Volumes/Recovery (apfs, local, journaled, nobrowse)
+/dev/disk8s1 on /Volumes/Installer 1.0 (apfs, local, nodev, read-only, quarantine)
+/dev/disk6s1 on /Volumes/Foto (2024) (exfat, local, nodev, nosuid, noowners)
+/dev/disk7s1 on /Volumes/Windows (ntfs, local, read-only, noowners)
+//u@nas/dati on /Volumes/dati (smbfs, nodev, nosuid, mounted by u)
+";
+        let expected = [
+            "/",
+            "/Volumes/Foto (2024)",
+            "/Volumes/Windows",
+            "/Volumes/dati",
+        ];
+        assert_eq!(parse_macos_mounts(text), expected.map(PathBuf::from));
+    }
+
+    #[test]
+    fn linux_volumes_exclude_system_mounts_and_repeated_devices() {
+        let text = r"proc /proc proc rw 0 0
+/dev/nvme0n1p2 /home btrfs rw,subvol=/home 0 0
+/dev/nvme0n1p2 / btrfs rw,subvol=/ 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw 0 0
+/dev/loop3 /snap/core/1 squashfs ro 0 0
+/dev/sda1 /media/u/Disco\040esterno ext4 rw 0 0
+nas:/dati /mnt/dati nfs4 rw 0 0
+tmpfs /run tmpfs rw 0 0
+";
+        let expected = ["/", "/mnt/dati", "/media/u/Disco esterno"];
+        assert_eq!(parse_linux_mounts(text), expected.map(PathBuf::from));
+    }
+
+    #[test]
+    fn windows_drives_show_label_and_letter() {
+        let text = "C:\\\tSistema\t1000\t250\r\nD:\\\t\t500\t100\r\nE:\\\tVuoto\t0\t0\r\n";
+        let drives = parse_windows_drives(text);
+        let names: Vec<_> = drives.iter().map(|disk| disk.name.as_str()).collect();
+        assert_eq!(names, ["Sistema (C:)", "D:"]);
+        assert_eq!(drives[0].path, PathBuf::from("C:\\"));
+        assert_eq!((drives[0].total, drives[0].free), (1000, 250));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_disk_is_listed_with_its_space() {
+        let disks = disks();
+        let root = disks.iter().find(|disk| disk.path == Path::new("/"));
+        let root = root.expect("disco di avvio");
+        assert!(!root.name.is_empty() && root.total > 0 && root.free <= root.total);
+    }
 
     #[test]
     fn test_reveal_label_non_empty() {

@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const MAX_RECENT: usize = 5;
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Settings {
     pub language: Language,
@@ -14,6 +16,12 @@ pub struct Settings {
     /// macOS: include Scrivania, Documenti e Download nelle analisi più ampie.
     #[serde(default)]
     pub personal_folders: bool,
+    /// Ultime cartelle analizzate, dalla più recente.
+    #[serde(default)]
+    pub recent: Vec<PathBuf>,
+    /// Larghezza scelta per il riepilogo laterale.
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
     #[serde(skip)]
     file: Option<PathBuf>,
 }
@@ -52,6 +60,17 @@ impl Settings {
 
     fn read(path: &Path) -> Option<Self> {
         serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    /// Porta la cartella in cima alle recenti, senza ripetizioni.
+    pub fn add_recent(&mut self, path: &Path) {
+        // Un percorso non Unicode non si può scrivere in JSON.
+        if path.to_str().is_none() {
+            return;
+        }
+        self.recent.retain(|recent| recent != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(MAX_RECENT);
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -93,10 +112,24 @@ mod tests {
         let old = Settings::load_from(Some(path.clone()), || Language::Fr);
         assert_eq!(old.language, Language::De);
         assert!(!old.disk_usage && !old.personal_folders);
+        assert!(old.recent.is_empty() && old.sidebar_width.is_none());
         fs::write(&path, r#"{"language":"ja"}"#).unwrap();
         assert_eq!(
             Settings::load_from(Some(path), || Language::Fr).language,
             Language::Fr
         );
+    }
+    #[test]
+    fn recent_folders_are_unique_limited_and_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::load_from(Some(path.clone()), || Language::En);
+        for name in ["/a", "/b", "/c", "/d", "/e", "/f", "/c"] {
+            settings.add_recent(Path::new(name));
+        }
+        settings.save().unwrap();
+        let saved = Settings::load_from(Some(path), || Language::En);
+        let expected = ["/c", "/f", "/e", "/d", "/b"].map(PathBuf::from);
+        assert_eq!(saved.recent, expected);
     }
 }

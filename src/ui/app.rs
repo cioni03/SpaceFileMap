@@ -5,13 +5,14 @@ use crate::{
         visible_items, Action, Info, Message, Node, SortColumn, SortOrder, View,
     },
     platform::{
-        canonical_path, context_menu_installed, delete_to_trash, disk_space, home_dir,
-        install_context_menu, is_protected_path, open_file, uninstall_context_menu, HOME_SHORTCUTS,
+        canonical_path, context_menu_installed, delete_to_trash, disk_space, disks, home_dir,
+        install_context_menu, is_protected_path, open_file, uninstall_context_menu, Disk,
+        HOME_SHORTCUTS,
     },
     scanner::{scan, ScanContext},
     settings::Settings,
     ui::{
-        components::{accent_button, card, indeterminate_bar, logo},
+        components::{accent_button, card, indeterminate_bar, logo, place_row, PLACE_ROW_H},
         theme::{sb, ACCENT, ACCENT_2, BG, CARD, CONTROL_H, DIM, PANEL, RED, STROKE, TEXT},
         updates::{background, Updates},
         views::{
@@ -38,6 +39,8 @@ use std::{
 };
 
 const SIDEBAR_MIN_WIDTH: f32 = 1030.0;
+const SIDEBAR_WIDTH: f32 = 320.0;
+const SIDEBAR_MIN: f32 = 260.0;
 const MAX_HISTORY: usize = 100;
 const NAV_FADE_SECS: f32 = 0.18;
 /// Poco più del tempo che egui concede per un doppio clic.
@@ -106,6 +109,8 @@ struct Trashing {
 
 pub struct SpaceFileMap {
     pub root: Option<Node>,
+    /// Risultati messi da parte mentre si guarda la schermata iniziale.
+    parked: Option<Node>,
     pub root_path: PathBuf,
     pub current: Vec<usize>,
     pub receiver: Option<Receiver<Message>>,
@@ -134,6 +139,10 @@ pub struct SpaceFileMap {
     disk: Option<(u64, u64)>,
     disk_request: Option<PathBuf>,
     disk_result: Option<Receiver<Option<(u64, u64)>>>,
+    /// Dischi della schermata iniziale.
+    disks: Vec<Disk>,
+    disks_request: bool,
+    disks_result: Option<Receiver<Vec<Disk>>>,
     export_request: Option<ExportFormat>,
     exporting: Option<(String, Receiver<std::io::Result<()>>)>,
     trashing: Option<Trashing>,
@@ -165,6 +174,7 @@ impl SpaceFileMap {
         let quick = quick_folders(&home);
         Self {
             root: None,
+            parked: None,
             root_path: home.clone(),
             current: vec![],
             receiver: None,
@@ -192,6 +202,9 @@ impl SpaceFileMap {
             disk: None,
             disk_request: Some(home.clone()),
             disk_result: None,
+            disks: Vec::new(),
+            disks_request: true,
+            disks_result: None,
             export_request: None,
             exporting: None,
             trashing: None,
@@ -360,6 +373,28 @@ impl SpaceFileMap {
             };
             let _ = tx.send(message);
         }));
+    }
+
+    fn can_go_home(&self) -> bool {
+        self.root.is_some() && !self.busy && self.trashing.is_none() && self.exporting.is_none()
+    }
+
+    /// Mostra la schermata iniziale conservando i risultati.
+    fn go_home(&mut self) {
+        if self.can_go_home() {
+            self.parked = self.root.take();
+            self.disks_request = true;
+            self.error = None;
+            self.status = "welcome.startHint".into();
+        }
+    }
+
+    fn resume_results(&mut self) {
+        if let Some(root) = self.parked.take() {
+            self.root = Some(root);
+            self.restore_path_input();
+            self.status_at = None;
+        }
     }
 
     fn set_current(&mut self, path: Vec<usize>) {
@@ -720,6 +755,22 @@ impl SpaceFileMap {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        // Tornando all'app si aggiornano i dischi collegati nel frattempo.
+        let returned = ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true)));
+        self.disks_request |= returned && self.disks_result.is_none();
+        if self.root.is_none() && std::mem::take(&mut self.disks_request) {
+            self.disks_result = Some(background(ctx, disks));
+        }
+        if let Some(result) = &self.disks_result {
+            match result.try_recv() {
+                Ok(disks) => {
+                    self.disks = disks;
+                    self.disks_result = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.disks_result = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         self.poll_trash();
         if let Some((name, result)) = &self.exporting {
             let result = match result.try_recv() {
@@ -793,6 +844,8 @@ impl SpaceFileMap {
         let lang = self.settings.language;
         let mut pick = false;
         let mut scan = false;
+        let mut home = false;
+        let can_go_home = self.can_go_home();
         let compact = ctx.screen_rect().width() < 820.0;
         egui::TopBottomPanel::top(if compact { "header_compact" } else { "header" })
             .default_height(if compact { 86.0 } else { 54.0 })
@@ -803,13 +856,36 @@ impl SpaceFileMap {
             )
             .show(ctx, |ui| {
                 let brand = |ui: &mut egui::Ui| {
-                    logo(ui, 26.0);
-                    ui.label(RichText::new("SpaceFileMap").font(sb(15.0)));
+                    let brand = ui.scope(|ui| {
+                        logo(ui, 26.0);
+                        let name = RichText::new("SpaceFileMap").font(sb(15.0));
+                        ui.add(Label::new(name).selectable(false));
+                    });
+                    if !can_go_home {
+                        return false;
+                    }
+                    let hint = lang.t("header.home");
+                    let id = ui.id().with("home");
+                    let resp = ui.interact(brand.response.rect, id, egui::Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint)
+                    });
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            resp.rect.expand(3.0),
+                            6.0,
+                            Stroke::new(1.0_f32, ACCENT),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(hint)
+                        .clicked()
                 };
                 let settings = |ui: &mut egui::Ui| ui.button(lang.t("settings.title")).clicked();
                 if compact {
                     ui.horizontal(|ui| {
-                        brand(ui);
+                        home |= brand(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             self.settings_open |= settings(ui);
                         });
@@ -818,7 +894,7 @@ impl SpaceFileMap {
                 }
                 ui.horizontal(|ui| {
                     if !compact {
-                        brand(ui);
+                        home |= brand(ui);
                         ui.add_space(12.0);
                     }
                     if !compact {
@@ -892,6 +968,9 @@ impl SpaceFileMap {
                     }
                 });
             });
+        if home {
+            self.go_home();
+        }
         (pick, scan)
     }
 
@@ -1467,15 +1546,21 @@ impl SpaceFileMap {
         let lang = self.settings.language;
         let mut pick = false;
         let mut quick_scan = None;
+        let mut resume = false;
         let height = ui.available_height();
         let compact = height < 365.0;
         let padding = if compact { 14 } else { 26 };
+        let rows = self.disks.len().max(self.settings.recent.len());
+        // Titolo, margini e distanza dalle cartelle rapide.
+        let places_height = if rows > 0 {
+            rows as f32 * PLACE_ROW_H + 60.0
+        } else {
+            0.0
+        };
         let card_height = if self.busy {
             146.0
-        } else if compact {
-            222.0
         } else {
-            314.0
+            places_height + if compact { 222.0 } else { 314.0 }
         };
         let top_space = ((height - card_height) / 2.0).clamp(0.0, 132.0);
 
@@ -1516,10 +1601,24 @@ impl SpaceFileMap {
 
                             self.draw_welcome_intro(ui, compact);
                             ui.add_space(if compact { 10.0 } else { 18.0 });
-                            pick = accent_button(
-                                ui,
-                                lang.t("welcome.choose"),
-                                Vec2::new(196.0, CONTROL_H),
+                            let button = Vec2::new(196.0, CONTROL_H);
+                            let count = if self.parked.is_some() { 2.0 } else { 1.0 };
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(count * button.x + (count - 1.0) * 8.0, button.y),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    pick = accent_button(ui, lang.t("welcome.choose"), button);
+                                    if self.parked.is_some() {
+                                        resume = ui
+                                            .add(
+                                                Button::new(lang.t("welcome.resume"))
+                                                    .min_size(button),
+                                            )
+                                            .on_hover_text(self.root_path.display().to_string())
+                                            .clicked();
+                                    }
+                                },
                             );
                             ui.add_space(5.0);
                             ui.label(RichText::new(lang.t("welcome.drop")).size(12.0).color(DIM));
@@ -1564,13 +1663,115 @@ impl SpaceFileMap {
                                         }
                                     });
                                 });
+                            if rows > 0 {
+                                ui.add_space(12.0);
+                                if let Some(path) = self.draw_places(ui) {
+                                    quick_scan = Some(path);
+                                }
+                            }
                         });
                 });
             });
+        if resume {
+            self.resume_results();
+        }
         if let Some(path) = quick_scan {
             self.start_scan(path);
         }
         pick
+    }
+
+    /// Dischi e cartelle recenti, affiancati quando ci sono entrambi.
+    fn draw_places(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        let lang = self.settings.language;
+        let mut picked = None;
+        let mut clear = false;
+        let panel = |ui: &mut egui::Ui, content: &mut dyn FnMut(&mut egui::Ui)| {
+            Frame::new()
+                .fill(PANEL)
+                .corner_radius(12.0)
+                .inner_margin(Margin::symmetric(6, 9))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    content(ui);
+                });
+        };
+        let heading = |ui: &mut egui::Ui, key: &'static str| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(lang.t(key)).font(sb(11.0)).color(DIM));
+        };
+        let title_row = Vec2::new(0.0, 22.0);
+        let row = egui::Layout::left_to_right(egui::Align::Center);
+        let mut disks = |ui: &mut egui::Ui| {
+            let size = Vec2::new(ui.available_width(), title_row.y);
+            ui.allocate_ui_with_layout(size, row, |ui| heading(ui, "welcome.disks"));
+            for disk in &self.disks {
+                let space = lang.format(
+                    "disk.free",
+                    &[
+                        ("free", &lang.size(disk.free)),
+                        ("total", &lang.size(disk.total)),
+                    ],
+                );
+                let used = 1.0 - disk.free as f32 / disk.total.max(1) as f32;
+                if place_row(ui, &disk.name, &space, Some(used))
+                    .on_hover_text(disk.path.display().to_string())
+                    .clicked()
+                {
+                    picked = Some(disk.path.clone());
+                }
+            }
+        };
+        let mut chosen = None;
+        let mut recent = |ui: &mut egui::Ui| {
+            let size = Vec2::new(ui.available_width(), title_row.y);
+            ui.allocate_ui_with_layout(size, row, |ui| {
+                heading(ui, "welcome.recent");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().interact_size.y = title_row.y;
+                    ui.spacing_mut().button_padding = Vec2::new(8.0, 0.0);
+                    let label = RichText::new(lang.t("welcome.clearRecent")).size(11.5);
+                    clear = ui
+                        .add(Button::new(label.color(DIM)).frame(false))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(lang.t("welcome.clearRecentHint"))
+                        .clicked();
+                });
+            });
+            for path in &self.settings.recent {
+                let full = path.display().to_string();
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| full.clone());
+                if place_row(ui, &name, &full, None)
+                    .on_hover_text(&full)
+                    .clicked()
+                {
+                    chosen = Some(path.clone());
+                }
+            }
+        };
+        match (self.disks.is_empty(), self.settings.recent.is_empty()) {
+            (false, false) => {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.columns(2, |columns| {
+                    panel(&mut columns[0], &mut disks);
+                    panel(&mut columns[1], &mut recent);
+                });
+            }
+            (false, true) => panel(ui, &mut disks),
+            (true, false) => panel(ui, &mut recent),
+            (true, true) => {}
+        }
+        if clear {
+            self.settings.recent.clear();
+            self.save_settings();
+            if let Some((message, true)) = self.settings_message.take() {
+                self.error = Some(message);
+            }
+        }
+        picked.or(chosen)
     }
 
     fn draw_welcome_intro(&self, ui: &mut egui::Ui, compact: bool) {
@@ -1853,6 +2054,9 @@ impl eframe::App for SpaceFileMap {
                                 self.skipped_paths = skipped_paths;
                                 self.skipped_open = false;
                                 self.disk_request = Some(root_path.clone());
+                                self.settings.add_recent(&root_path);
+                                // Un elenco di recenti non salvato non merita un errore.
+                                let _ = self.settings.save();
                                 self.nav_at = None;
                                 self.status = Text::count("scan.complete", count as u64);
                                 self.status_at = Some(Instant::now());
@@ -1870,6 +2074,7 @@ impl eframe::App for SpaceFileMap {
                                     root.swap_measure();
                                 }
                                 self.root = Some(root);
+                                self.parked = None;
                                 self.root_path = root_path;
                                 self.restore_place(place);
                                 self.pending_delete.clear();
@@ -1922,15 +2127,24 @@ impl eframe::App for SpaceFileMap {
 
         let mut out = FrameOutput::default();
         if wide && self.show_inspector && self.root.is_some() {
-            egui::SidePanel::right("sidebar")
-                .resizable(false)
-                .exact_width(320.0)
+            let max = (ctx.screen_rect().width() * 0.5).min(640.0);
+            let id = egui::Id::new("sidebar");
+            let panel = egui::SidePanel::right(id)
+                .resizable(true)
+                .default_width(self.settings.sidebar_width.unwrap_or(SIDEBAR_WIDTH))
+                .width_range(SIDEBAR_MIN..=max)
                 .frame(
                     Frame::default()
                         .fill(PANEL)
                         .inner_margin(Margin::symmetric(12, 10)),
                 )
                 .show(ctx, |ui| self.draw_inspector(ui, &mut out));
+            // Solo alla fine del trascinamento: una finestra stretta non cambia la preferenza.
+            let edge = ctx.read_response(id.with("__resize"));
+            if edge.is_some_and(|edge| edge.drag_stopped()) {
+                self.settings.sidebar_width = Some(panel.response.rect.width());
+                let _ = self.settings.save();
+            }
         }
 
         let mut from_summary = out.selected.is_some();
@@ -2164,6 +2378,7 @@ impl eframe::App for SpaceFileMap {
         }
         if !modal_open
             && !ctx.wants_keyboard_input()
+            && self.root.is_some()
             && ctx.input(|i| i.key_pressed(Key::Backspace))
             && !self.current.is_empty()
         {
@@ -2194,7 +2409,10 @@ mod tests {
 
     impl Default for SpaceFileMap {
         fn default() -> Self {
-            Self::new(Settings::load_from(None, || Language::It))
+            let mut app = Self::new(Settings::load_from(None, || Language::It));
+            // I dischi veri arrivano quando capita e sposterebbero la schermata.
+            app.disks_request = false;
+            app
         }
     }
 
@@ -3116,6 +3334,161 @@ mod tests {
             }
             assert!(((shortcuts[0].x + shortcuts[4].x) / 2.0 - center).abs() < 3.0);
         }
+    }
+
+    #[test]
+    fn welcome_lists_disks_and_recent_folders() {
+        for size in [Vec2::new(560.0, 900.0), Vec2::new(1180.0, 760.0)] {
+            for language in Language::ALL {
+                let ctx = themed();
+                let mut app = SpaceFileMap {
+                    disks: vec![Disk {
+                        name: "Disco".into(),
+                        path: "/disco".into(),
+                        total: 1024,
+                        free: 512,
+                    }],
+                    ..Default::default()
+                };
+                app.settings.language = language;
+                for i in 0..5 {
+                    app.settings
+                        .add_recent(Path::new(&format!("/prove/recente{i}")));
+                }
+                let output = draw_sized(&mut app, &ctx, size, vec![]);
+                for key in ["welcome.disks", "welcome.recent", "welcome.clearRecent"] {
+                    visible_label(&output, language.t(key));
+                }
+                visible_label(&output, "Disco");
+                visible_label(&output, "recente0");
+                visible_label(&output, "/prove/recente4");
+            }
+        }
+    }
+
+    #[test]
+    fn recent_folders_can_be_scanned_and_cleared() {
+        let ctx = themed();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_path(temp.path()).unwrap().join("progetto");
+        std::fs::create_dir(&folder).unwrap();
+        let mut app = SpaceFileMap::default();
+        app.settings.add_recent(Path::new("/altra"));
+        app.settings.add_recent(&folder);
+        let size = Vec2::new(1180.0, 760.0);
+        let click = |app: &mut SpaceFileMap, pos| {
+            for pressed in [None, Some(true), Some(false)] {
+                let event = match pressed {
+                    None => egui::Event::PointerMoved(pos),
+                    Some(pressed) => egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                };
+                draw_sized(app, &ctx, size, vec![event]);
+            }
+        };
+        let output = draw_sized(&mut app, &ctx, size, vec![]);
+        click(&mut app, visible_label(&output, "progetto"));
+        assert!(app.busy);
+        app.scan_workers.pop().unwrap().join().unwrap();
+        draw_sized(&mut app, &ctx, size, vec![]);
+        assert_eq!(app.root_path, folder);
+        assert_eq!(app.settings.recent, [folder, "/altra".into()]);
+
+        app.root = None;
+        draw_sized(&mut app, &ctx, size, vec![]);
+        let output = draw_sized(&mut app, &ctx, size, vec![]);
+        click(&mut app, visible_label(&output, "Svuota"));
+        assert!(app.settings.recent.is_empty());
+    }
+
+    #[test]
+    fn logo_returns_to_the_welcome_screen_without_losing_the_results() {
+        for width in [560.0, 1180.0] {
+            let ctx = themed();
+            let mut app = results();
+            app.status_at = Some(Instant::now());
+            let output = draw(&mut app, &ctx, width, vec![]);
+            let logo = visible_label(&output, "SpaceFileMap");
+
+            app.busy = true;
+            click(&mut app, &ctx, width, logo);
+            assert!(app.root.is_some(), "non durante un'analisi");
+            app.busy = false;
+            draw(&mut app, &ctx, width, vec![]);
+
+            click(&mut app, &ctx, width, logo);
+            assert!(app.root.is_none());
+            app.disks_request = false;
+            draw(
+                &mut app,
+                &ctx,
+                width,
+                vec![key(Key::Backspace, Modifiers::NONE)],
+            );
+            let output = draw(&mut app, &ctx, width, vec![]);
+            visible_label(&output, "Scegli una cartella…");
+            let resume = visible_label(&output, "Torna ai risultati");
+            click(&mut app, &ctx, width, resume);
+            assert!(app.root.is_some() && app.parked.is_none());
+            assert_eq!(app.current, vec![0], "si resta nella cartella aperta");
+            assert_eq!(app.path_input, "/cartella");
+        }
+    }
+
+    #[test]
+    fn sidebar_width_is_dragged_limited_and_remembered() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("settings.json");
+        let size = Vec2::new(1180.0, 760.0);
+        let load = || SpaceFileMap {
+            settings: Settings::load_from(Some(file.clone()), || Language::It),
+            ..results()
+        };
+        let width = |ctx: &egui::Context| {
+            egui::containers::panel::PanelState::load(ctx, egui::Id::new("sidebar"))
+                .unwrap()
+                .rect
+                .width()
+        };
+        let ctx = themed();
+        let mut app = load();
+        draw_sized(&mut app, &ctx, size, vec![]);
+        assert_eq!(width(&ctx), SIDEBAR_WIDTH);
+        let mut drag = |from: f32, to: f32| {
+            let at = |x| egui::Pos2::new(x, 500.0);
+            let button = |x, pressed| egui::Event::PointerButton {
+                pos: at(x),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            for event in [
+                egui::Event::PointerMoved(at(from)),
+                button(from, true),
+                egui::Event::PointerMoved(at((from + to) / 2.0)),
+                egui::Event::PointerMoved(at(to)),
+                button(to, false),
+            ] {
+                draw_sized(&mut app, &ctx, size, vec![event]);
+            }
+            draw_sized(&mut app, &ctx, size, vec![]);
+            width(&ctx)
+        };
+        assert_eq!(drag(860.0, 740.0), 440.0);
+        assert_eq!(drag(740.0, 100.0), 590.0, "metà finestra al massimo");
+        assert_eq!(drag(590.0, 1150.0), SIDEBAR_MIN);
+        assert_eq!(drag(1180.0 - SIDEBAR_MIN, 780.0), 400.0);
+
+        // Alla riapertura si ritrova; una finestra più stretta non la modifica.
+        let ctx = themed();
+        let mut app = load();
+        draw_sized(&mut app, &ctx, size, vec![]);
+        assert_eq!(width(&ctx), 400.0);
+        assert_eq!(app.settings.sidebar_width, Some(400.0));
     }
 
     #[test]
