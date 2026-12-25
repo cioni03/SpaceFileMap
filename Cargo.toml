@@ -26,5 +26,14 @@ sha2 = "0.10"
 [dev-dependencies]
 sha2 = "0.10"
 
-[build-dependencies]
+# Icona dell'eseguibile: serve solo compilando su Windows.
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+# Compilazioni di sviluppo più rapide: bastano file e riga negli errori.
+[profile.dev]
+debug = "line-tables-only"
+
+# Eseguibile più piccolo senza rallentare la compilazione.
+[profile.release]
+strip = true

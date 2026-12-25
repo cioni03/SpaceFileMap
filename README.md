@@ -59,7 +59,7 @@ Download the package for your system. These links follow the [**latest stable re
 
 | System | Download |
 |---|---|
-| macOS (Intel and Apple Silicon, universal) | [Download DMG](https://github.com/cioni03/SpaceFileMap/releases/latest/download/SpaceFileMap-macOS.dmg) |
+| macOS (Apple Silicon) | [Download DMG](https://github.com/cioni03/SpaceFileMap/releases/latest/download/SpaceFileMap-macOS.dmg) |
 | Windows (x86_64) | [Download EXE](https://github.com/cioni03/SpaceFileMap/releases/latest/download/SpaceFileMap-Windows.exe) |
 | Linux (x86_64) | [Download AppImage](https://github.com/cioni03/SpaceFileMap/releases/latest/download/SpaceFileMap-Linux.AppImage) |
 

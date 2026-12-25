@@ -73,7 +73,7 @@ pub struct Update {
 
 fn asset_suffix(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
-        ("macos", "x86_64" | "aarch64") => Some("macOS.dmg"),
+        ("macos", "aarch64") => Some("macOS.dmg"),
         ("windows", "x86_64") => Some("Windows.exe"),
         ("linux", "x86_64") => Some("Linux.AppImage"),
         _ => None,
@@ -290,16 +290,12 @@ mod tests {
         let make = || release("v2.0.0", "Windows.exe");
         assert!(select(make(), [1, 0, 0], None, "windows", "aarch64").is_none());
         assert!(select(make(), [1, 0, 0], None, "windows", "x86_64").is_some());
-        for arch in ["aarch64", "x86_64"] {
-            assert!(select(
-                release("v2.0.0", "macOS.dmg"),
-                [1, 0, 0],
-                None,
-                "macos",
-                arch
-            )
-            .is_some());
-        }
+        let mac = |arch| {
+            let release = release("v2.0.0", "macOS.dmg");
+            select(release, [1, 0, 0], None, "macos", arch)
+        };
+        assert!(mac("aarch64").is_some());
+        assert!(mac("x86_64").is_none(), "il DMG non gira sui Mac Intel");
         let mut r = release("v2.0.0", "Linux.AppImage");
         r.assets[0].browser_download_url = "https://example.org/file".into();
         assert!(linux(r, None).is_none());
