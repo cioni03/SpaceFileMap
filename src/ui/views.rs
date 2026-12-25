@@ -1066,18 +1066,26 @@ pub fn draw_folder_summary(ui: &mut egui::Ui, node: &Node) {
 
 pub fn draw_details(ui: &mut egui::Ui, info: &Info, out: &mut FrameOutput) {
     let lang = language(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            out.deselect |= ui
-                .button("×")
-                .on_hover_text(lang.t("multi.clear"))
-                .clicked();
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(RichText::new(&info.name).font(sb(15.0))).truncate())
-                    .on_hover_text(&info.name);
-            });
-        });
-    });
+    // Il pulsante sta accanto a nome e dimensione: su una riga sua, alla finestra
+    // minima spingerebbe le azioni fuori vista.
+    let area = ui.available_rect_before_wrap();
+    let close = Rect::from_min_size(
+        Pos2::new(area.right() - CONTROL_H, area.top()),
+        Vec2::splat(CONTROL_H),
+    );
+    let padding = std::mem::take(&mut ui.spacing_mut().button_padding.x);
+    out.deselect |= ui
+        .place(close, Button::new("×"))
+        .on_hover_text(lang.t("multi.clear"))
+        .clicked();
+    ui.spacing_mut().button_padding.x = padding;
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(area.with_max_x(close.left() - 8.0)),
+        |ui| {
+            ui.add(Label::new(RichText::new(&info.name).font(sb(15.0))).truncate())
+                .on_hover_text(&info.name);
+        },
+    );
     ui.label(RichText::new(lang.size(info.size)).font(sb(19.0)));
     ui.label(
         RichText::new(if info.dir {

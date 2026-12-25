@@ -2882,7 +2882,10 @@ mod tests {
         let mut app = SpaceFileMap::default();
         let scan = |app: &mut SpaceFileMap| {
             app.start_scan(temp.path().to_path_buf());
-            app.scan_workers.pop().unwrap().join().unwrap();
+            // L'analisi può essere già finita, e il suo thread già rimosso.
+            for worker in app.scan_workers.drain(..) {
+                worker.join().unwrap();
+            }
             draw(app, &ctx, 900.0, vec![]);
         };
         scan(&mut app);
@@ -3250,7 +3253,10 @@ mod tests {
         let shortcut = visible_label(&output, "Scrivania");
         click(&mut app, &ctx, width, shortcut);
         assert!(app.busy);
-        app.scan_workers.pop().unwrap().join().unwrap();
+        // L'analisi può essere già finita, e il suo thread già rimosso.
+        for worker in app.scan_workers.drain(..) {
+            worker.join().unwrap();
+        }
         draw(&mut app, &ctx, width, vec![]);
         assert_eq!(app.root_path, canonical_path(&desktop).unwrap());
         assert_eq!(app.root.as_ref().unwrap().file_count(), 1);
@@ -3393,7 +3399,10 @@ mod tests {
         let output = draw_sized(&mut app, &ctx, size, vec![]);
         click(&mut app, visible_label(&output, "progetto"));
         assert!(app.busy);
-        app.scan_workers.pop().unwrap().join().unwrap();
+        // L'analisi può essere già finita, e il suo thread già rimosso.
+        for worker in app.scan_workers.drain(..) {
+            worker.join().unwrap();
+        }
         draw_sized(&mut app, &ctx, size, vec![]);
         assert_eq!(app.root_path, folder);
         assert_eq!(app.settings.recent, [folder, "/altra".into()]);
